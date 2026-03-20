@@ -34,7 +34,6 @@ var (
 const (
 	maxChunkLimit      = 4096
 	maxAttachmentBytes = 50 * 1024 * 1024
-	draftThreshold     = 200
 )
 
 var photoExts = map[string]bool{
@@ -104,6 +103,10 @@ var (
 	bootAccess *Access
 	bot        *tele.Bot
 	botUsername string
+
+	// Per-chat draft IDs: set on inbound, consumed by reply tool.
+	draftMu sync.Mutex
+	drafts  = map[string]int{}
 )
 
 // --- Logging ---
@@ -687,19 +690,21 @@ func handleReply(args map[string]any) (string, bool) {
 		replyTo, _ = strconv.Atoi(replyToStr)
 	}
 
+	// Clear the "thinking" draft by sending the first chunk as the final draft text.
+	draftMu.Lock()
+	draftID, hasDraft := drafts[chatID]
+	delete(drafts, chatID)
+	draftMu.Unlock()
+	if hasDraft {
+		_ = bot.SendMessageDraft(chat, draftID, chunks[0])
+	}
+
 	var sentIDs []int
 	for i, c := range chunks {
 		shouldReplyTo := replyTo != 0 && replyMode != "off" && (replyMode == "all" || i == 0)
 		opts := &tele.SendOptions{}
 		if shouldReplyTo {
 			opts.ReplyTo = &tele.Message{ID: replyTo}
-		}
-
-		// Stream first chunk via draft for visual effect
-		if i == 0 && len(c) > draftThreshold {
-			draftID := generateDraftID()
-			_ = bot.SendMessageDraft(chat, draftID, c[:len(c)/2])
-			time.Sleep(100 * time.Millisecond)
 		}
 
 		msg, err := bot.Send(chat, c, opts)
@@ -801,7 +806,17 @@ func handleInbound(msg *tele.Message, text string, downloadImage func() (string,
 	access := result.access
 	chatID := strconv.FormatInt(msg.Chat.ID, 10)
 
-	go func() { _ = bot.Notify(msg.Chat, tele.Typing) }()
+	// Show a persistent "thinking" draft threaded under the user's message.
+	draftID := generateDraftID()
+	draftMu.Lock()
+	drafts[chatID] = draftID
+	draftMu.Unlock()
+	go func() {
+		_ = bot.SendMessageDraft(
+			&tele.Chat{ID: msg.Chat.ID}, draftID, "·",
+			&tele.SendOptions{ReplyTo: &tele.Message{ID: msg.ID}},
+		)
+	}()
 
 	if access.AckReaction != "" {
 		ack := access.AckReaction
