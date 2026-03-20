@@ -1,7 +1,8 @@
 {
   "mcpServers": {
     "telegram": {
-      "command": "${CLAUDE_PLUGIN_ROOT}/cc-telegram"
+      "command": "go",
+      "args": ["run", "${CLAUDE_PLUGIN_ROOT}"]
     }
   }
 }
