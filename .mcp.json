@@ -1,8 +1,8 @@
 {
   "mcpServers": {
-    "telegram": {
-      "command": "go",
-      "args": ["run", "${CLAUDE_PLUGIN_ROOT}"]
+    "tg-channel": {
+      "command": "sh",
+      "args": ["-c", "cd '${CLAUDE_PLUGIN_ROOT}' && go build -o cc-telegram . 2>/dev/null && exec ./cc-telegram"]
     }
   }
 }

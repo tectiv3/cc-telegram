@@ -7,9 +7,9 @@
   },
   "plugins": [
     {
-      "name": "telegram",
+      "name": "tg-channel",
       "description": "Telegram channel for Claude Code — messaging bridge with built-in access control.",
-      "version": "0.0.1",
+      "version": "0.0.2",
       "source": "./"
     }
   ]
