@@ -1,0 +1,16 @@
+{
+  "name": "cc-telegram",
+  "description": "Telegram channel plugin for Claude Code",
+  "owner": {
+    "name": "tectiv3",
+    "email": "tectiv3@users.noreply.github.com"
+  },
+  "plugins": [
+    {
+      "name": "telegram",
+      "description": "Telegram channel for Claude Code — messaging bridge with built-in access control.",
+      "version": "0.0.1",
+      "source": "./"
+    }
+  ]
+}

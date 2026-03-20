@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "telegram": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/cc-telegram"
+    }
+  }
+}
