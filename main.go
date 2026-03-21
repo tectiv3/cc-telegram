@@ -42,15 +42,15 @@ var photoExts = map[string]bool{
 
 // Compiled regexes for markdown→HTML conversion
 var (
-	reFencedCode  = regexp.MustCompile("(?s)```(\\w*)\\n(.*?)```")
-	reInlineCode  = regexp.MustCompile("`([^`\n]+)`")
-	reBold        = regexp.MustCompile(`\*\*(.+?)\*\*`)
-	reBoldUnderscore = regexp.MustCompile(`__(.+?)__`)
-	reStrike      = regexp.MustCompile(`~~(.+?)~~`)
-	reItalicStar  = regexp.MustCompile(`(?:^|[\s(])\*([^*\n]+?)\*(?:[\s).,!?;:]|$)`)
+	reFencedCode       = regexp.MustCompile("(?s)```(\\w*)\\n(.*?)```")
+	reInlineCode       = regexp.MustCompile("`([^`\n]+)`")
+	reBold             = regexp.MustCompile(`\*\*(.+?)\*\*`)
+	reBoldUnderscore   = regexp.MustCompile(`__(.+?)__`)
+	reStrike           = regexp.MustCompile(`~~(.+?)~~`)
+	reItalicStar       = regexp.MustCompile(`(?:^|[\s(])\*([^*\n]+?)\*(?:[\s).,!?;:]|$)`)
 	reItalicUnderscore = regexp.MustCompile(`(?:^|[\s(])_([^_\n]+?)_(?:[\s).,!?;:]|$)`)
-	reLink        = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
-	reHeader      = regexp.MustCompile(`(?m)^#{1,6}\s+(.*)$`)
+	reLink             = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
+	reHeader           = regexp.MustCompile(`(?m)^#{1,6}\s+(.*)$`)
 )
 
 // --- Types ---
@@ -69,15 +69,15 @@ type GroupPolicy struct {
 }
 
 type Access struct {
-	DMPolicy        string                 `json:"dmPolicy"`
-	AllowFrom       []string               `json:"allowFrom"`
+	DMPolicy        string                  `json:"dmPolicy"`
+	AllowFrom       []string                `json:"allowFrom"`
 	Groups          map[string]GroupPolicy  `json:"groups"`
 	Pending         map[string]PendingEntry `json:"pending"`
-	MentionPatterns []string               `json:"mentionPatterns,omitempty"`
-	AckReaction     string                 `json:"ackReaction,omitempty"`
-	ReplyToMode     string                 `json:"replyToMode,omitempty"`
-	TextChunkLimit  int                    `json:"textChunkLimit,omitempty"`
-	ChunkMode       string                 `json:"chunkMode,omitempty"`
+	MentionPatterns []string                `json:"mentionPatterns,omitempty"`
+	AckReaction     string                  `json:"ackReaction,omitempty"`
+	ReplyToMode     string                  `json:"replyToMode,omitempty"`
+	TextChunkLimit  int                     `json:"textChunkLimit,omitempty"`
+	ChunkMode       string                  `json:"chunkMode,omitempty"`
 }
 
 // --- JSON-RPC ---
@@ -110,21 +110,26 @@ type jrpcNotification struct {
 // --- Globals ---
 
 var (
-	accessMu   sync.Mutex
-	stdoutMu   sync.Mutex
-	staticMode bool
-	bootAccess *Access
-	bot        *tele.Bot
+	accessMu    sync.Mutex
+	stdoutMu    sync.Mutex
+	staticMode  bool
+	bootAccess  *Access
+	bot         *tele.Bot
 	botUsername string
 
-	// Per-chat draft IDs: set on inbound, consumed by reply tool.
+	// Per-chat draft state: set on inbound, consumed by reply tool.
 	draftMu sync.Mutex
-	drafts  = map[string]int{}
+	drafts  = map[string]draftState{}
 
 	// Pending permission relay requests
 	permMu       sync.Mutex
 	pendingPerms = map[string]*PermissionRequest{}
 )
+
+type draftState struct {
+	ID    int
+	MsgID int // inbound message ID for reply threading
+}
 
 type PermissionRequest struct {
 	ToolName  string         `json:"tool_name"`
@@ -813,7 +818,7 @@ func handleInitialize(id json.RawMessage) jrpcResponse {
 		Result: map[string]any{
 			"protocolVersion": "2025-03-26",
 			"capabilities": map[string]any{
-				"tools":        map[string]any{},
+				"tools": map[string]any{},
 				"experimental": map[string]any{
 					"claude/channel":    map[string]any{},
 					"claude/permission": map[string]any{},
@@ -996,11 +1001,15 @@ func handleReply(args map[string]any) (string, bool) {
 
 	// Dismiss the "thinking" draft, then send the real reply via bot.Send().
 	draftMu.Lock()
-	draftID, hasDraft := drafts[chatID]
+	draft, hasDraft := drafts[chatID]
 	delete(drafts, chatID)
 	draftMu.Unlock()
 	if hasDraft {
-		_ = bot.SendMessageDraft(chat, draftID, chunks[0])
+		_ = bot.SendMessageDraft(chat, draft.ID, chunks[0])
+		// Use the inbound message ID for threading if caller didn't specify reply_to
+		if replyTo == 0 {
+			replyTo = draft.MsgID
+		}
 	}
 
 	var sentIDs []int
@@ -1155,15 +1164,14 @@ func handleInbound(msg *tele.Message, text string, downloadImage func() (string,
 	// Cancel any stale draft from a previous unanswered message.
 	draftMu.Lock()
 	if oldDraft, ok := drafts[chatID]; ok {
-		go func() { _ = bot.SendMessageDraft(&tele.Chat{ID: msg.Chat.ID}, oldDraft, "") }()
+		go func() { _ = bot.SendMessageDraft(msg.Sender, oldDraft.ID, "") }()
 	}
 	// Show a persistent "thinking" draft threaded under the user's message.
 	draftID := generateDraftID()
-	drafts[chatID] = draftID
+	drafts[chatID] = draftState{ID: draftID, MsgID: msg.ID}
 	draftMu.Unlock()
 	go func() {
-		_ = bot.SendMessageDraft(
-			&tele.Chat{ID: msg.Chat.ID}, draftID, "·",
+		_ = bot.SendMessageDraft(msg.Sender, draftID, "·",
 			&tele.SendOptions{ReplyTo: &tele.Message{ID: msg.ID}},
 		)
 	}()
