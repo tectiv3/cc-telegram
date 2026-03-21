@@ -40,6 +40,19 @@ var photoExts = map[string]bool{
 	".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true,
 }
 
+// Compiled regexes for markdown→HTML conversion
+var (
+	reFencedCode  = regexp.MustCompile("(?s)```(\\w*)\\n(.*?)```")
+	reInlineCode  = regexp.MustCompile("`([^`\n]+)`")
+	reBold        = regexp.MustCompile(`\*\*(.+?)\*\*`)
+	reBoldUnderscore = regexp.MustCompile(`__(.+?)__`)
+	reStrike      = regexp.MustCompile(`~~(.+?)~~`)
+	reItalicStar  = regexp.MustCompile(`(?:^|[\s(])\*([^*\n]+?)\*(?:[\s).,!?;:]|$)`)
+	reItalicUnderscore = regexp.MustCompile(`(?:^|[\s(])_([^_\n]+?)_(?:[\s).,!?;:]|$)`)
+	reLink        = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
+	reHeader      = regexp.MustCompile(`(?m)^#{1,6}\s+(.*)$`)
+)
+
 // --- Types ---
 
 type PendingEntry struct {
@@ -107,12 +120,32 @@ var (
 	// Per-chat draft IDs: set on inbound, consumed by reply tool.
 	draftMu sync.Mutex
 	drafts  = map[string]int{}
+
+	// Pending permission relay requests
+	permMu       sync.Mutex
+	pendingPerms = map[string]*PermissionRequest{}
 )
+
+type PermissionRequest struct {
+	ToolName  string         `json:"tool_name"`
+	ToolInput map[string]any `json:"tool_input"`
+	SessionID string         `json:"session_id"`
+	RequestID string         `json:"request_id"`
+	TgMsgID   int
+	TgChatID  int64
+	CreatedAt int64
+}
 
 // --- Logging ---
 
+var logFile *os.File
+
 func logf(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "telegram channel: "+format+"\n", args...)
+	msg := fmt.Sprintf("telegram channel: "+format+"\n", args...)
+	fmt.Fprint(os.Stderr, msg)
+	if logFile != nil {
+		fmt.Fprint(logFile, time.Now().Format("15:04:05")+" "+msg)
+	}
 }
 
 // --- .env loader ---
@@ -281,6 +314,93 @@ func chunk(text string, limit int, mode string) []string {
 	return out
 }
 
+var htmlEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
+func htmlEscape(s string) string { return htmlEscaper.Replace(s) }
+
+func markdownToTelegramHTML(text string) string {
+	// 1. Extract fenced code blocks
+	var codeBlocks []struct{ lang, code string }
+	text = reFencedCode.ReplaceAllStringFunc(text, func(m string) string {
+		parts := reFencedCode.FindStringSubmatch(m)
+		idx := len(codeBlocks)
+		codeBlocks = append(codeBlocks, struct{ lang, code string }{parts[1], parts[2]})
+		return fmt.Sprintf("\x00CB%d\x00", idx)
+	})
+
+	// 2. Extract inline code
+	var inlineCodes []string
+	text = reInlineCode.ReplaceAllStringFunc(text, func(m string) string {
+		parts := reInlineCode.FindStringSubmatch(m)
+		idx := len(inlineCodes)
+		inlineCodes = append(inlineCodes, parts[1])
+		return fmt.Sprintf("\x00IC%d\x00", idx)
+	})
+
+	// 3. HTML-escape remaining text
+	text = htmlEscape(text)
+
+	// 4. Markdown conversions (order matters)
+	text = reBold.ReplaceAllString(text, "<b>$1</b>")
+	text = reBoldUnderscore.ReplaceAllString(text, "<b>$1</b>")
+	text = reStrike.ReplaceAllString(text, "<s>$1</s>")
+	text = reItalicStar.ReplaceAllStringFunc(text, func(m string) string {
+		parts := reItalicStar.FindStringSubmatch(m)
+		return strings.Replace(m, "*"+parts[1]+"*", "<i>"+parts[1]+"</i>", 1)
+	})
+	text = reItalicUnderscore.ReplaceAllStringFunc(text, func(m string) string {
+		parts := reItalicUnderscore.FindStringSubmatch(m)
+		return strings.Replace(m, "_"+parts[1]+"_", "<i>"+parts[1]+"</i>", 1)
+	})
+	text = reLink.ReplaceAllString(text, `<a href="$2">$1</a>`)
+	text = reHeader.ReplaceAllString(text, "<b>$1</b>")
+
+	// Blockquotes: merge consecutive > lines
+	lines := strings.Split(text, "\n")
+	var out []string
+	inBlock := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "&gt; ") {
+			content := trimmed[len("&gt; "):]
+			if !inBlock {
+				out = append(out, "<blockquote>"+content)
+				inBlock = true
+			} else {
+				out = append(out, content)
+			}
+		} else {
+			if inBlock {
+				out[len(out)-1] += "</blockquote>"
+				inBlock = false
+			}
+			out = append(out, line)
+		}
+	}
+	if inBlock {
+		out[len(out)-1] += "</blockquote>"
+	}
+	text = strings.Join(out, "\n")
+
+	// 5. Restore inline code
+	for i, code := range inlineCodes {
+		text = strings.Replace(text, fmt.Sprintf("\x00IC%d\x00", i), "<code>"+htmlEscape(code)+"</code>", 1)
+	}
+
+	// 6. Restore code blocks
+	for i, cb := range codeBlocks {
+		var replacement string
+		if cb.lang != "" {
+			replacement = fmt.Sprintf("<pre><code class=\"language-%s\">%s</code></pre>", cb.lang, htmlEscape(cb.code))
+		} else {
+			replacement = "<pre>" + htmlEscape(cb.code) + "</pre>"
+		}
+		text = strings.Replace(text, fmt.Sprintf("\x00CB%d\x00", i), replacement, 1)
+	}
+
+	return text
+}
+
 func isMentioned(msg *tele.Message, extraPatterns []string) bool {
 	if msg == nil {
 		return false
@@ -341,6 +461,25 @@ func generateDraftID() int {
 func parseChatID(s string) int64 {
 	id, _ := strconv.ParseInt(s, 10, 64)
 	return id
+}
+
+func acquireLock() {
+	lockPath := filepath.Join(stateDir, "telegram.lock")
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		logf("cannot create state dir: %v", err)
+		os.Exit(1)
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		logf("cannot open lock file: %v", err)
+		os.Exit(1)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		logf("another instance is already running (lock: %s)", lockPath)
+		os.Exit(1)
+	}
+	// f intentionally kept open — flock held until process exits
 }
 
 func setReaction(chatID string, msgID int, emoji string) {
@@ -461,7 +600,7 @@ var instructions = strings.Join([]string{
 	"",
 	`Messages from Telegram arrive as <channel source="telegram" chat_id="..." message_id="..." user="..." ts="...">. If the tag has an image_path attribute, Read that file — it is a photo the sender attached. Reply with the reply tool — pass chat_id back. Use reply_to (set to a message_id) only when replying to an earlier message; the latest message doesn't need a quote-reply, omit reply_to for normal responses.`,
 	"",
-	`reply accepts file paths (files: ["/abs/path.png"]) for attachments. Use react to add emoji reactions, and edit_message to update a message you previously sent (e.g. progress → result).`,
+	`reply accepts file paths (files: ["/abs/path.png"]) for attachments. Use react to add emoji reactions, and edit_message to update a message you previously sent (e.g. progress → result). Messages may include file_id in metadata for attachments (documents, voice, video, audio). Use download_attachment with the file_id to save the file locally and read it.`,
 	"",
 	"Telegram's Bot API exposes no history or search — you only see messages as they arrive. If you need earlier context, ask the user to paste it or summarize.",
 	"",
@@ -499,8 +638,10 @@ func runMCP() {
 		if err := json.Unmarshal(line, &req); err != nil {
 			continue
 		}
-		// Notifications have no ID — nothing to respond to.
+		// Notifications have no ID — dispatch but don't respond.
 		if len(req.ID) == 0 || string(req.ID) == "null" {
+			logf("notification received: method=%s", req.Method)
+			handleNotification(req.Method, req.Params)
 			continue
 		}
 
@@ -521,6 +662,150 @@ func runMCP() {
 	}
 }
 
+func handleNotification(method string, params json.RawMessage) {
+	switch method {
+	case "notifications/claude/permission-request":
+		handlePermissionRequest(params)
+	}
+}
+
+func handlePermissionRequest(params json.RawMessage) {
+	logf("permission-request: raw params: %s", string(params))
+	var req struct {
+		ToolName  string         `json:"tool_name"`
+		ToolInput map[string]any `json:"tool_input"`
+		SessionID string         `json:"session_id"`
+		RequestID string         `json:"request_id"`
+	}
+	if err := json.Unmarshal(params, &req); err != nil {
+		logf("permission-request: bad params: %v", err)
+		return
+	}
+	logf("permission-request: tool=%s session=%s request=%s", req.ToolName, req.SessionID, req.RequestID)
+
+	accessMu.Lock()
+	access := loadAccess()
+	accessMu.Unlock()
+
+	if len(access.AllowFrom) == 0 {
+		logf("permission-request: no allowlisted users to forward to")
+		return
+	}
+	targetChatID := parseChatID(access.AllowFrom[0])
+
+	inputJSON, _ := json.MarshalIndent(req.ToolInput, "", "  ")
+	inputStr := string(inputJSON)
+	if len(inputStr) > 800 {
+		inputStr = inputStr[:800] + "\n..."
+	}
+
+	text := fmt.Sprintf(
+		"<b>Permission request</b>\n\n<b>Tool:</b> <code>%s</code>\n<b>Input:</b>\n<pre>%s</pre>\n\nAllow or deny?",
+		htmlEscape(req.ToolName),
+		htmlEscape(inputStr),
+	)
+
+	callbackID := generatePairingCode()
+	markup := &tele.ReplyMarkup{}
+	markup.InlineKeyboard = [][]tele.InlineButton{
+		{
+			{Unique: "perm_allow", Text: "Allow", Data: callbackID},
+			{Unique: "perm_deny", Text: "Deny", Data: callbackID},
+		},
+	}
+
+	chat := &tele.Chat{ID: targetChatID}
+	msg, err := bot.Send(chat, text, &tele.SendOptions{
+		ParseMode:   tele.ModeHTML,
+		ReplyMarkup: markup,
+	})
+	if err != nil {
+		logf("permission-request: failed to send: %v", err)
+		return
+	}
+
+	permMu.Lock()
+	pendingPerms[callbackID] = &PermissionRequest{
+		ToolName:  req.ToolName,
+		ToolInput: req.ToolInput,
+		SessionID: req.SessionID,
+		RequestID: req.RequestID,
+		TgMsgID:   msg.ID,
+		TgChatID:  targetChatID,
+		CreatedAt: time.Now().UnixMilli(),
+	}
+	permMu.Unlock()
+}
+
+func handlePermissionDecision(c tele.Context, allow bool) {
+	callbackID := c.Callback().Data
+
+	permMu.Lock()
+	perm, ok := pendingPerms[callbackID]
+	if ok {
+		delete(pendingPerms, callbackID)
+	}
+	permMu.Unlock()
+
+	if !ok {
+		_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: "Expired or already handled."})
+		return
+	}
+
+	decision := "deny"
+	label := "Denied"
+	if allow {
+		decision = "allow"
+		label = "Allowed"
+	}
+
+	logf("permission-decision: tool=%s decision=%s request=%s", perm.ToolName, decision, perm.RequestID)
+	writeJSON(jrpcNotification{
+		JSONRPC: "2.0",
+		Method:  "notifications/claude/permission-approval",
+		Params: map[string]any{
+			"decision":   decision,
+			"tool_name":  perm.ToolName,
+			"session_id": perm.SessionID,
+			"request_id": perm.RequestID,
+		},
+	})
+
+	updatedText := fmt.Sprintf("<b>Permission request</b>\n\n<b>Tool:</b> <code>%s</code>\n\n<b>Decision:</b> %s",
+		htmlEscape(perm.ToolName), label)
+	_, _ = bot.Edit(&tele.Message{ID: perm.TgMsgID, Chat: &tele.Chat{ID: perm.TgChatID}}, updatedText, tele.ModeHTML)
+
+	_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: label})
+}
+
+func pruneStalePermissions() {
+	permMu.Lock()
+	defer permMu.Unlock()
+	cutoff := time.Now().UnixMilli() - 5*60*1000
+	for id, perm := range pendingPerms {
+		if perm.CreatedAt < cutoff {
+			delete(pendingPerms, id)
+			// Auto-deny expired requests
+			writeJSON(jrpcNotification{
+				JSONRPC: "2.0",
+				Method:  "notifications/claude/permission-approval",
+				Params: map[string]any{
+					"decision":   "deny",
+					"tool_name":  perm.ToolName,
+					"session_id": perm.SessionID,
+					"request_id": perm.RequestID,
+				},
+			})
+			_, _ = bot.Edit(
+				&tele.Message{ID: perm.TgMsgID, Chat: &tele.Chat{ID: perm.TgChatID}},
+				fmt.Sprintf("<b>Permission request</b>\n\n<b>Tool:</b> <code>%s</code>\n\n<b>Decision:</b> Expired (auto-denied)",
+					htmlEscape(perm.ToolName)),
+				tele.ModeHTML,
+			)
+		}
+	}
+}
+
 func handleInitialize(id json.RawMessage) jrpcResponse {
 	return jrpcResponse{
 		JSONRPC: "2.0",
@@ -529,7 +814,10 @@ func handleInitialize(id json.RawMessage) jrpcResponse {
 			"protocolVersion": "2025-03-26",
 			"capabilities": map[string]any{
 				"tools":        map[string]any{},
-				"experimental": map[string]any{"claude/channel": map[string]any{}},
+				"experimental": map[string]any{
+					"claude/channel":    map[string]any{},
+					"claude/permission": map[string]any{},
+				},
 			},
 			"serverInfo": map[string]any{
 				"name":    "telegram",
@@ -593,6 +881,20 @@ func handleToolsList(id json.RawMessage) jrpcResponse {
 						"required": []string{"chat_id", "message_id", "text"},
 					},
 				},
+				map[string]any{
+					"name":        "download_attachment",
+					"description": "Download a Telegram file attachment by file_id. Returns the local path where the file was saved.",
+					"inputSchema": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"file_id": map[string]any{
+								"type":        "string",
+								"description": "Telegram file_id from the inbound message metadata.",
+							},
+						},
+						"required": []string{"file_id"},
+					},
+				},
 			},
 		},
 	}
@@ -617,6 +919,8 @@ func handleToolsCall(id json.RawMessage, params json.RawMessage) jrpcResponse {
 		text, isErr = handleReact(p.Arguments)
 	case "edit_message":
 		text, isErr = handleEditMessage(p.Arguments)
+	case "download_attachment":
+		text, isErr = handleDownloadAttachment(p.Arguments)
 	default:
 		text = "unknown tool: " + p.Name
 		isErr = true
@@ -690,7 +994,7 @@ func handleReply(args map[string]any) (string, bool) {
 		replyTo, _ = strconv.Atoi(replyToStr)
 	}
 
-	// Clear the "thinking" draft by sending the first chunk as the final draft text.
+	// Dismiss the "thinking" draft, then send the real reply via bot.Send().
 	draftMu.Lock()
 	draftID, hasDraft := drafts[chatID]
 	delete(drafts, chatID)
@@ -702,12 +1006,12 @@ func handleReply(args map[string]any) (string, bool) {
 	var sentIDs []int
 	for i, c := range chunks {
 		shouldReplyTo := replyTo != 0 && replyMode != "off" && (replyMode == "all" || i == 0)
-		opts := &tele.SendOptions{}
+		opts := &tele.SendOptions{ParseMode: tele.ModeHTML}
 		if shouldReplyTo {
 			opts.ReplyTo = &tele.Message{ID: replyTo}
 		}
 
-		msg, err := bot.Send(chat, c, opts)
+		msg, err := bot.Send(chat, markdownToTelegramHTML(c), opts)
 		if err != nil {
 			return fmt.Sprintf("reply failed after %d of %d chunk(s) sent: %s", len(sentIDs), len(chunks), err), true
 		}
@@ -775,7 +1079,7 @@ func handleEditMessage(args map[string]any) (string, bool) {
 	}
 
 	msgID, _ := strconv.Atoi(msgIDStr)
-	edited, err := bot.Edit(&tele.Message{ID: msgID, Chat: &tele.Chat{ID: parseChatID(chatID)}}, text)
+	edited, err := bot.Edit(&tele.Message{ID: msgID, Chat: &tele.Chat{ID: parseChatID(chatID)}}, markdownToTelegramHTML(text), tele.ModeHTML)
 	if err != nil {
 		return "edit_message failed: " + err.Error(), true
 	}
@@ -786,9 +1090,51 @@ func handleEditMessage(args map[string]any) (string, bool) {
 	return fmt.Sprintf("edited (id: %s)", id), false
 }
 
+func handleDownloadAttachment(args map[string]any) (string, bool) {
+	fileID, _ := args["file_id"].(string)
+	if fileID == "" {
+		return "download_attachment failed: file_id is required", true
+	}
+
+	f, err := bot.FileByID(fileID)
+	if err != nil {
+		return "download_attachment failed: " + err.Error(), true
+	}
+
+	reader, err := bot.File(&f)
+	if err != nil {
+		return "download_attachment failed: " + err.Error(), true
+	}
+	defer reader.Close()
+
+	ext := "bin"
+	if f.FilePath != "" {
+		if idx := strings.LastIndex(f.FilePath, "."); idx >= 0 {
+			ext = f.FilePath[idx+1:]
+		}
+	}
+
+	_ = os.MkdirAll(inboxDir, 0755)
+	shortID := fileID
+	if len(shortID) > 12 {
+		shortID = shortID[:12]
+	}
+	path := filepath.Join(inboxDir, fmt.Sprintf("%d-%s.%s", time.Now().UnixMilli(), shortID, ext))
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return "download_attachment failed: " + err.Error(), true
+	}
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		return "download_attachment failed: " + err.Error(), true
+	}
+
+	result, _ := json.Marshal(map[string]string{"path": path})
+	return string(result), false
+}
+
 // --- Telegram inbound ---
 
-func handleInbound(msg *tele.Message, text string, downloadImage func() (string, error)) {
+func handleInbound(msg *tele.Message, text string, downloadImage func() (string, error), extraMeta ...map[string]string) {
 	result := gate(msg)
 	if result.action == gateDrop {
 		return
@@ -806,9 +1152,13 @@ func handleInbound(msg *tele.Message, text string, downloadImage func() (string,
 	access := result.access
 	chatID := strconv.FormatInt(msg.Chat.ID, 10)
 
+	// Cancel any stale draft from a previous unanswered message.
+	draftMu.Lock()
+	if oldDraft, ok := drafts[chatID]; ok {
+		go func() { _ = bot.SendMessageDraft(&tele.Chat{ID: msg.Chat.ID}, oldDraft, "") }()
+	}
 	// Show a persistent "thinking" draft threaded under the user's message.
 	draftID := generateDraftID()
-	draftMu.Lock()
 	drafts[chatID] = draftID
 	draftMu.Unlock()
 	go func() {
@@ -817,6 +1167,7 @@ func handleInbound(msg *tele.Message, text string, downloadImage func() (string,
 			&tele.SendOptions{ReplyTo: &tele.Message{ID: msg.ID}},
 		)
 	}()
+	go func() { _ = bot.Notify(&tele.Chat{ID: msg.Chat.ID}, tele.Typing) }()
 
 	if access.AckReaction != "" {
 		ack := access.AckReaction
@@ -849,6 +1200,11 @@ func handleInbound(msg *tele.Message, text string, downloadImage func() (string,
 	}
 	if imagePath != "" {
 		meta["image_path"] = imagePath
+	}
+	if len(extraMeta) > 0 {
+		for k, v := range extraMeta[0] {
+			meta[k] = v
+		}
 	}
 
 	sendChannelNotification(text, meta)
@@ -885,6 +1241,9 @@ func main() {
 	envFile = filepath.Join(stateDir, ".env")
 	inboxDir = filepath.Join(stateDir, "inbox")
 
+	acquireLock()
+	_ = os.MkdirAll(stateDir, 0700)
+	logFile, _ = os.OpenFile(filepath.Join(stateDir, "plugin.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	loadEnvFile()
 
 	token := os.Getenv("TELEGRAM_BOT_TOKEN")
@@ -927,8 +1286,12 @@ func main() {
 		if caption == "" {
 			caption = "(photo)"
 		}
+		photo := c.Message().Photo
+		extra := map[string]string{"file_type": "photo"}
+		if photo != nil {
+			extra["file_id"] = photo.FileID
+		}
 		handleInbound(c.Message(), caption, func() (string, error) {
-			photo := c.Message().Photo
 			if photo == nil {
 				return "", fmt.Errorf("no photo data")
 			}
@@ -955,7 +1318,70 @@ func main() {
 				return "", err
 			}
 			return path, os.WriteFile(path, data, 0644)
+		}, extra)
+		return nil
+	})
+
+	bot.Handle(tele.OnDocument, func(c tele.Context) error {
+		doc := c.Message().Document
+		caption := c.Message().Caption
+		if caption == "" {
+			caption = fmt.Sprintf("(document: %s)", doc.FileName)
+		}
+		handleInbound(c.Message(), caption, nil, map[string]string{
+			"file_id":   doc.FileID,
+			"file_name": doc.FileName,
+			"file_type": "document",
 		})
+		return nil
+	})
+
+	bot.Handle(tele.OnVoice, func(c tele.Context) error {
+		voice := c.Message().Voice
+		caption := c.Message().Caption
+		if caption == "" {
+			caption = "(voice message)"
+		}
+		handleInbound(c.Message(), caption, nil, map[string]string{
+			"file_id":   voice.FileID,
+			"file_type": "voice",
+		})
+		return nil
+	})
+
+	bot.Handle(tele.OnVideo, func(c tele.Context) error {
+		video := c.Message().Video
+		caption := c.Message().Caption
+		if caption == "" {
+			caption = "(video)"
+		}
+		handleInbound(c.Message(), caption, nil, map[string]string{
+			"file_id":   video.FileID,
+			"file_type": "video",
+		})
+		return nil
+	})
+
+	bot.Handle(tele.OnAudio, func(c tele.Context) error {
+		audio := c.Message().Audio
+		caption := c.Message().Caption
+		if caption == "" {
+			caption = fmt.Sprintf("(audio: %s)", audio.FileName)
+		}
+		handleInbound(c.Message(), caption, nil, map[string]string{
+			"file_id":   audio.FileID,
+			"file_name": audio.FileName,
+			"file_type": "audio",
+		})
+		return nil
+	})
+
+	bot.Handle(&tele.InlineButton{Unique: "perm_allow"}, func(c tele.Context) error {
+		handlePermissionDecision(c, true)
+		return nil
+	})
+	bot.Handle(&tele.InlineButton{Unique: "perm_deny"}, func(c tele.Context) error {
+		handlePermissionDecision(c, false)
 		return nil
 	})
 
@@ -965,6 +1391,7 @@ func main() {
 			defer ticker.Stop()
 			for range ticker.C {
 				checkApprovals()
+				pruneStalePermissions()
 			}
 		}()
 	}
