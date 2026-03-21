@@ -155,6 +155,7 @@ var (
 	// Dashboard auth
 	dashToken string
 
+	// NOTE: accepts any origin. Safe for localhost-only single-user; revisit if exposed to network.
 	wsUpgrader = websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 )
 
@@ -201,6 +202,7 @@ func dbSaveSession(s *SessionRecord) {
 	if sessDB == nil {
 		return
 	}
+	// NOTE: INSERT OR REPLACE resets ended_at/archived_at on reconnect. Use upsert if preserving those matters.
 	sessDB.Exec(`INSERT OR REPLACE INTO sessions (id, cwd, project, started_at, status) VALUES (?, ?, ?, ?, 'active')`,
 		s.ID, s.CWD, s.Project, s.StartedAt)
 }
@@ -494,10 +496,11 @@ func assertAllowedChat(chatID string) error {
 func assertSendable(f string) error {
 	real, err := filepath.EvalSymlinks(f)
 	if err != nil {
-		return nil
+		return fmt.Errorf("cannot resolve path: %s: %w", f, err)
 	}
 	stateReal, err := filepath.EvalSymlinks(stateDir)
 	if err != nil {
+		// Can't resolve state dir — nothing to protect against.
 		return nil
 	}
 	inbox := filepath.Join(stateReal, "inbox")
@@ -691,6 +694,8 @@ func isMentioned(msg *tele.Message, extraPatterns []string) bool {
 	if msg.ReplyTo != nil && msg.ReplyTo.Sender != nil && msg.ReplyTo.Sender.Username == botUsername {
 		return true
 	}
+	// NOTE: compiled per message. Cache if performance matters. User-supplied patterns
+	// could be ReDoS vectors (e.g. "(a+)+$"); acceptable for single-user.
 	for _, pat := range extraPatterns {
 		re, err := regexp.Compile("(?i)" + pat)
 		if err != nil {
@@ -703,6 +708,9 @@ func isMentioned(msg *tele.Message, extraPatterns []string) bool {
 	return false
 }
 
+// NOTE: 24-bit entropy (6 hex chars). Fine for time-limited pairing codes.
+// Also used for callback IDs — low collision risk at typical concurrency but
+// increase to 8+ bytes if brute-force on callback buttons becomes a concern.
 func generatePairingCode() string {
 	buf := make([]byte, 3)
 	rand.Read(buf)
@@ -1053,6 +1061,8 @@ func handlePermissionDecision(c tele.Context, allow bool) {
 	wsBroadcast("answered", callbackID, map[string]string{"result": label})
 }
 
+// NOTE: calls writeJSON while holding permMu (lock ordering: permMu → stdoutMu).
+// Safe as long as no reverse ordering exists. Could block if stdout is slow.
 func pruneStalePermissions() {
 	permMu.Lock()
 	defer permMu.Unlock()
@@ -1397,6 +1407,7 @@ func handleDownloadAttachment(args map[string]any) (string, bool) {
 		shortID = shortID[:12]
 	}
 	path := filepath.Join(inboxDir, fmt.Sprintf("%d-%s.%s", time.Now().UnixMilli(), shortID, ext))
+	// NOTE: no size limit on download. Telegram Bot API caps at 20MB (50MB local API).
 	data, err := io.ReadAll(reader)
 	if err != nil {
 		return "download_attachment failed: " + err.Error(), true
@@ -1541,6 +1552,8 @@ func hookSocketPath() string {
 	return filepath.Join(stateDir, "hook.sock")
 }
 
+// NOTE: socket has no auth beyond filesystem permissions. Any local process can connect.
+// Acceptable for single-user; add SO_PEERCRED check if multi-user.
 func startHookListener() net.Listener {
 	sockPath := hookSocketPath()
 	_ = os.Remove(sockPath)
@@ -1563,7 +1576,8 @@ func startHookListener() net.Listener {
 
 func handleHookConnection(conn net.Conn) {
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(5 * time.Minute))
+	// Short deadline for initial read; extended per tool type below.
+	conn.SetDeadline(time.Now().Add(30 * time.Second))
 
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 256*1024), 256*1024)
@@ -1575,6 +1589,16 @@ func handleHookConnection(conn net.Conn) {
 	if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
 		logf("hook: bad request: %v", err)
 		return
+	}
+
+	// Extend deadline based on how long the handler may block.
+	switch req.ToolName {
+	case "Stop":
+		conn.SetDeadline(time.Now().Add(6 * time.Hour))
+	case "SessionStart":
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+	default:
+		conn.SetDeadline(time.Now().Add(5 * time.Minute))
 	}
 
 	var resp any
@@ -2054,8 +2078,12 @@ func handleStopRelay(req HookRequest) any {
 func handleStopReplyButton(c tele.Context) {
 	callbackID := c.Callback().Data
 
+	// Delete from map immediately to prevent Finish button from racing.
 	stopMu.Lock()
 	ps, ok := pendingStops[callbackID]
+	if ok {
+		delete(pendingStops, callbackID)
+	}
 	stopMu.Unlock()
 
 	if !ok {
@@ -2065,12 +2093,9 @@ func handleStopReplyButton(c tele.Context) {
 
 	_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: "Send your reply..."})
 
-	// Update buttons to show waiting state
 	_, _ = bot.Edit(&tele.Message{ID: ps.TgMsgID, Chat: &tele.Chat{ID: ps.TgChatID}},
 		"🛑 <b>Session stopped</b>\n\n⏳ Waiting for your reply...", tele.ModeHTML)
 
-	// Wait for the next text message from this chat via a dedicated channel.
-	// Register a text waiter that handleInbound will check.
 	replyCh := make(chan string, 1)
 	chatID := strconv.FormatInt(ps.TgChatID, 10)
 	textWaiterMu.Lock()
@@ -2085,13 +2110,7 @@ func handleStopReplyButton(c tele.Context) {
 
 	select {
 	case reply := <-replyCh:
-		// Delete from pending so Finish button won't work after reply.
-		stopMu.Lock()
-		delete(pendingStops, callbackID)
-		stopMu.Unlock()
-
 		ps.AnswerCh <- &StopAnswer{Reply: reply}
-
 		short := reply
 		if len(short) > 30 {
 			short = short[:30] + "..."
@@ -2102,9 +2121,6 @@ func handleStopReplyButton(c tele.Context) {
 	case <-time.After(5 * time.Minute):
 		_, _ = bot.Edit(&tele.Message{ID: ps.TgMsgID, Chat: &tele.Chat{ID: ps.TgChatID}},
 			"⏰ <b>Reply timed out</b>", tele.ModeHTML)
-		stopMu.Lock()
-		delete(pendingStops, callbackID)
-		stopMu.Unlock()
 		ps.AnswerCh <- &StopAnswer{}
 		wsBroadcast("answered", callbackID, map[string]string{"result": "Timed out"})
 	}
@@ -2845,6 +2861,7 @@ func main() {
 			}
 			_ = os.MkdirAll(inboxDir, 0755)
 			path := filepath.Join(inboxDir, fmt.Sprintf("%d-%s.%s", time.Now().UnixMilli(), photo.UniqueID, ext))
+			// NOTE: no size limit; Telegram Bot API caps photos at 20MB.
 			data, err := io.ReadAll(reader)
 			if err != nil {
 				return "", err
