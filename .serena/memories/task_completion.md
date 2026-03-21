@@ -1,5 +1,4 @@
 # Task Completion Checklist
 
-1. `go build -o cc-telegram .` — must compile cleanly
-2. `go vet ./...` — must pass
-3. Test manually if behavior changed (run binary, DM bot)
+1. `make check` — runs format, lint, and build (must all pass)
+2. Test manually if behavior changed (run binary, DM bot)

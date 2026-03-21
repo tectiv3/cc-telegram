@@ -143,14 +143,8 @@ type PermissionRequest struct {
 
 // --- Logging ---
 
-var logFile *os.File
-
 func logf(format string, args ...any) {
-	msg := fmt.Sprintf("telegram channel: "+format+"\n", args...)
-	fmt.Fprint(os.Stderr, msg)
-	if logFile != nil {
-		fmt.Fprint(logFile, time.Now().Format("15:04:05")+" "+msg)
-	}
+	fmt.Fprintf(os.Stderr, "telegram channel: "+format+"\n", args...)
 }
 
 // --- .env loader ---
@@ -468,6 +462,9 @@ func parseChatID(s string) int64 {
 	return id
 }
 
+// Held open for the lifetime of the process so GC never closes the fd and releases the flock.
+var lockFd *os.File
+
 func acquireLock() {
 	lockPath := filepath.Join(stateDir, "telegram.lock")
 	if err := os.MkdirAll(stateDir, 0700); err != nil {
@@ -484,7 +481,7 @@ func acquireLock() {
 		logf("another instance is already running (lock: %s)", lockPath)
 		os.Exit(1)
 	}
-	// f intentionally kept open — flock held until process exits
+	lockFd = f
 }
 
 func setReaction(chatID string, msgID int, emoji string) {
@@ -1251,7 +1248,6 @@ func main() {
 
 	acquireLock()
 	_ = os.MkdirAll(stateDir, 0700)
-	logFile, _ = os.OpenFile(filepath.Join(stateDir, "plugin.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	loadEnvFile()
 
 	token := os.Getenv("TELEGRAM_BOT_TOKEN")
