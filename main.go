@@ -3,11 +3,15 @@ package main
 import (
 	"bufio"
 	"crypto/rand"
+	"database/sql"
+	"embed"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -19,8 +23,13 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/gorilla/websocket"
 	tele "gopkg.in/telebot.v3"
+	_ "modernc.org/sqlite"
 )
+
+//go:embed web/index.html
+var dashboardHTML embed.FS
 
 // Paths — set in main()
 var (
@@ -39,6 +48,9 @@ const (
 var photoExts = map[string]bool{
 	".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true,
 }
+
+// Permission-reply spec: 5 lowercase letters a-z minus 'l', case-insensitive.
+var permissionReplyRE = regexp.MustCompile(`(?i)^\s*(y|yes|n|no)\s+([a-km-z]{5})\s*$`)
 
 // Compiled regexes for markdown→HTML conversion
 var (
@@ -124,7 +136,161 @@ var (
 	// Pending permission relay requests
 	permMu       sync.Mutex
 	pendingPerms = map[string]*PermissionRequest{}
+
+	// Pending question relay (hook → socket → Telegram → callback → socket)
+	questionMu       sync.Mutex
+	pendingQuestions = map[string]*PendingQuestion{}
+
+	// Pending hook permission relay
+	hookPermMu       sync.Mutex
+	pendingHookPerms = map[string]*PendingHookPermission{}
+
+	// Session database
+	sessDB *sql.DB
+
+	// WebSocket hub
+	wsClients   = map[*websocket.Conn]bool{}
+	wsClientsMu sync.Mutex
+
+	// Dashboard auth
+	dashToken string
+
+	wsUpgrader = websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 )
+
+type SessionRecord struct {
+	ID         string  `json:"id"`
+	CWD        string  `json:"cwd"`
+	Project    string  `json:"project"`
+	StartedAt  string  `json:"started_at"`
+	EndedAt    *string `json:"ended_at,omitempty"`
+	Status     string  `json:"status"`
+	ArchivedAt *string `json:"archived_at,omitempty"`
+}
+
+func initSessionDB() {
+	dbPath := filepath.Join(stateDir, "sessions.db")
+	var err error
+	sessDB, err = sql.Open("sqlite", dbPath+"?_pragma=journal_mode(wal)")
+	if err != nil {
+		logf("sessions db open failed: %v", err)
+		return
+	}
+	sessDB.Exec(`CREATE TABLE IF NOT EXISTS sessions (
+		id TEXT PRIMARY KEY,
+		cwd TEXT,
+		project TEXT,
+		started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		ended_at DATETIME,
+		status TEXT DEFAULT 'active',
+		archived_at DATETIME
+	)`)
+	sessDB.Exec(`CREATE TABLE IF NOT EXISTS events (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id TEXT,
+		type TEXT,
+		tool_name TEXT,
+		preview TEXT,
+		result TEXT,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	)`)
+	sessDB.Exec(`CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id)`)
+}
+
+func dbSaveSession(s *SessionRecord) {
+	if sessDB == nil {
+		return
+	}
+	sessDB.Exec(`INSERT OR REPLACE INTO sessions (id, cwd, project, started_at, status) VALUES (?, ?, ?, ?, 'active')`,
+		s.ID, s.CWD, s.Project, s.StartedAt)
+}
+
+func dbEndSession(id, status string) {
+	if sessDB == nil {
+		return
+	}
+	sessDB.Exec(`UPDATE sessions SET ended_at = CURRENT_TIMESTAMP, status = ? WHERE id = ?`, status, id)
+}
+
+func dbArchiveSession(id string) error {
+	if sessDB == nil {
+		return fmt.Errorf("no database")
+	}
+	_, err := sessDB.Exec(`UPDATE sessions SET archived_at = CURRENT_TIMESTAMP WHERE id = ?`, id)
+	return err
+}
+
+func dbActiveSessions() []SessionRecord {
+	if sessDB == nil {
+		return nil
+	}
+	rows, err := sessDB.Query(`SELECT id, cwd, project, started_at, status FROM sessions WHERE status = 'active' ORDER BY started_at DESC`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []SessionRecord
+	for rows.Next() {
+		var s SessionRecord
+		rows.Scan(&s.ID, &s.CWD, &s.Project, &s.StartedAt, &s.Status)
+		out = append(out, s)
+	}
+	return out
+}
+
+func dbRecentSessions(limit int) []SessionRecord {
+	if sessDB == nil {
+		return nil
+	}
+	rows, err := sessDB.Query(`SELECT id, cwd, project, started_at, ended_at, status FROM sessions WHERE archived_at IS NULL ORDER BY started_at DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []SessionRecord
+	for rows.Next() {
+		var s SessionRecord
+		rows.Scan(&s.ID, &s.CWD, &s.Project, &s.StartedAt, &s.EndedAt, &s.Status)
+		out = append(out, s)
+	}
+	return out
+}
+
+type EventRecord struct {
+	ID        int    `json:"id"`
+	SessionID string `json:"session_id"`
+	Type      string `json:"type"`
+	ToolName  string `json:"tool_name"`
+	Preview   string `json:"preview"`
+	Result    string `json:"result"`
+	CreatedAt string `json:"created_at"`
+}
+
+func dbSaveEvent(sessionID, eventType, toolName, preview, result string) {
+	if sessDB == nil {
+		return
+	}
+	sessDB.Exec(`INSERT INTO events (session_id, type, tool_name, preview, result) VALUES (?, ?, ?, ?, ?)`,
+		sessionID, eventType, toolName, preview, result)
+}
+
+func dbSessionEvents(sessionID string) []EventRecord {
+	if sessDB == nil {
+		return nil
+	}
+	rows, err := sessDB.Query(`SELECT id, session_id, type, tool_name, preview, result, created_at FROM events WHERE session_id = ? ORDER BY created_at DESC LIMIT 50`, sessionID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []EventRecord
+	for rows.Next() {
+		var e EventRecord
+		rows.Scan(&e.ID, &e.SessionID, &e.Type, &e.ToolName, &e.Preview, &e.Result, &e.CreatedAt)
+		out = append(out, e)
+	}
+	return out
+}
 
 type draftState struct {
 	ID    int
@@ -132,19 +298,79 @@ type draftState struct {
 }
 
 type PermissionRequest struct {
-	ToolName  string         `json:"tool_name"`
-	ToolInput map[string]any `json:"tool_input"`
-	SessionID string         `json:"session_id"`
-	RequestID string         `json:"request_id"`
-	TgMsgID   int
-	TgChatID  int64
-	CreatedAt int64
+	RequestID    string `json:"request_id"`
+	ToolName     string `json:"tool_name"`
+	Description  string `json:"description"`
+	InputPreview string `json:"input_preview"`
+	TgMsgID      int
+	TgChatID     int64
+	CreatedAt    int64
+}
+
+// --- Hook IPC types ---
+
+type HookRequest struct {
+	ToolName              string         `json:"tool_name"`
+	ToolInput             map[string]any `json:"tool_input"`
+	SessionID             string         `json:"session_id"`
+	CWD                   string         `json:"cwd"`
+	PermissionSuggestions []any          `json:"permission_suggestions,omitempty"`
+}
+
+type HookQuestion struct {
+	Question    string       `json:"question"`
+	Options     []HookOption `json:"options"`
+	MultiSelect bool         `json:"multiSelect"`
+	Header      string       `json:"header"`
+}
+
+type HookOption struct {
+	Label       string `json:"label"`
+	Description string `json:"description"`
+}
+
+type PendingQuestion struct {
+	CallbackID string
+	TgMsgID    int
+	TgChatID   int64
+	Options    []HookOption
+	AnswerCh   chan string // receives selected label, or "" for skip
+}
+
+type PendingHookPermission struct {
+	CallbackID            string
+	TgMsgID               int
+	TgChatID              int64
+	ToolName              string
+	Preview               string
+	SessionID             string
+	PermissionSuggestions []any
+	AnswerCh              chan *HookPermissionAnswer
+}
+
+type HookPermissionAnswer struct {
+	Behavior           string // "allow", "deny", or "" (skip)
+	UpdatedPermissions []any  // non-nil only for "allow all"
 }
 
 // --- Logging ---
 
+var mcpReady bool
+
 func logf(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "telegram channel: "+format+"\n", args...)
+	msg := fmt.Sprintf(format, args...)
+	fmt.Fprintf(os.Stderr, "telegram channel: %s\n", msg)
+	if mcpReady {
+		writeJSON(jrpcNotification{
+			JSONRPC: "2.0",
+			Method:  "notifications/message",
+			Params: map[string]any{
+				"level":  "info",
+				"logger": "tg-channel",
+				"data":   msg,
+			},
+		})
+	}
 }
 
 // --- .env loader ---
@@ -316,6 +542,42 @@ func chunk(text string, limit int, mode string) []string {
 var htmlEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 
 func htmlEscape(s string) string { return htmlEscaper.Replace(s) }
+
+// Extract the most useful part of input_preview for display.
+func formatInputPreview(toolName, raw string) string {
+	if raw == "" {
+		return ""
+	}
+	// Try to parse as JSON and extract the most relevant field.
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err == nil {
+		switch toolName {
+		case "Bash":
+			if cmd, ok := obj["command"].(string); ok {
+				if len(cmd) > 500 {
+					cmd = cmd[:500] + "..."
+				}
+				return cmd
+			}
+		case "Read", "Edit", "Write":
+			if fp, ok := obj["file_path"].(string); ok {
+				return fp
+			}
+		case "WebFetch", "WebSearch":
+			if u, ok := obj["url"].(string); ok {
+				return u
+			}
+			if q, ok := obj["query"].(string); ok {
+				return q
+			}
+		}
+	}
+	// Fallback: show raw preview, truncated.
+	if len(raw) > 500 {
+		raw = raw[:500] + "..."
+	}
+	return raw
+}
 
 func markdownToTelegramHTML(text string) string {
 	// 1. Extract fenced code blocks
@@ -651,6 +913,7 @@ func runMCP() {
 		switch req.Method {
 		case "initialize":
 			resp = handleInitialize(req.ID)
+			mcpReady = true
 		case "tools/list":
 			resp = handleToolsList(req.ID)
 		case "tools/call":
@@ -666,24 +929,23 @@ func runMCP() {
 
 func handleNotification(method string, params json.RawMessage) {
 	switch method {
-	case "notifications/claude/permission-request":
+	case "notifications/claude/channel/permission_request":
 		handlePermissionRequest(params)
 	}
 }
 
 func handlePermissionRequest(params json.RawMessage) {
-	logf("permission-request: raw params: %s", string(params))
 	var req struct {
-		ToolName  string         `json:"tool_name"`
-		ToolInput map[string]any `json:"tool_input"`
-		SessionID string         `json:"session_id"`
-		RequestID string         `json:"request_id"`
+		RequestID    string `json:"request_id"`
+		ToolName     string `json:"tool_name"`
+		Description  string `json:"description"`
+		InputPreview string `json:"input_preview"`
 	}
 	if err := json.Unmarshal(params, &req); err != nil {
 		logf("permission-request: bad params: %v", err)
 		return
 	}
-	logf("permission-request: tool=%s session=%s request=%s", req.ToolName, req.SessionID, req.RequestID)
+	logf("permission-request: tool=%s request=%s", req.ToolName, req.RequestID)
 
 	accessMu.Lock()
 	access := loadAccess()
@@ -693,50 +955,58 @@ func handlePermissionRequest(params json.RawMessage) {
 		logf("permission-request: no allowlisted users to forward to")
 		return
 	}
-	targetChatID := parseChatID(access.AllowFrom[0])
 
-	inputJSON, _ := json.MarshalIndent(req.ToolInput, "", "  ")
-	inputStr := string(inputJSON)
-	if len(inputStr) > 800 {
-		inputStr = inputStr[:800] + "\n..."
-	}
+	preview := formatInputPreview(req.ToolName, req.InputPreview)
 
 	text := fmt.Sprintf(
-		"<b>Permission request</b>\n\n<b>Tool:</b> <code>%s</code>\n<b>Input:</b>\n<pre>%s</pre>\n\nAllow or deny?",
+		"🔐 <b>Permission request</b> [<code>%s</code>]\n\n<b>%s</b>: %s",
+		htmlEscape(req.RequestID),
 		htmlEscape(req.ToolName),
-		htmlEscape(inputStr),
+		htmlEscape(req.Description),
 	)
+	if preview != "" {
+		text += "\n\n<code>" + htmlEscape(preview) + "</code>"
+	}
 
 	callbackID := generatePairingCode()
 	markup := &tele.ReplyMarkup{}
 	markup.InlineKeyboard = [][]tele.InlineButton{
 		{
-			{Unique: "perm_allow", Text: "Allow", Data: callbackID},
-			{Unique: "perm_deny", Text: "Deny", Data: callbackID},
+			{Unique: "perm_allow", Text: "✅ Allow", Data: callbackID},
+			{Unique: "perm_deny", Text: "❌ Deny", Data: callbackID},
 		},
 	}
 
-	chat := &tele.Chat{ID: targetChatID}
-	msg, err := bot.Send(chat, text, &tele.SendOptions{
-		ParseMode:   tele.ModeHTML,
-		ReplyMarkup: markup,
-	})
-	if err != nil {
-		logf("permission-request: failed to send: %v", err)
-		return
-	}
+	// Send to all allowlisted DMs (not groups).
+	for _, uid := range access.AllowFrom {
+		chatID := parseChatID(uid)
+		chat := &tele.Chat{ID: chatID}
+		msg, err := bot.Send(chat, text, &tele.SendOptions{
+			ParseMode:   tele.ModeHTML,
+			ReplyMarkup: markup,
+		})
+		if err != nil {
+			logf("permission-request: failed to send to %s: %v", uid, err)
+			continue
+		}
 
-	permMu.Lock()
-	pendingPerms[callbackID] = &PermissionRequest{
-		ToolName:  req.ToolName,
-		ToolInput: req.ToolInput,
-		SessionID: req.SessionID,
-		RequestID: req.RequestID,
-		TgMsgID:   msg.ID,
-		TgChatID:  targetChatID,
-		CreatedAt: time.Now().UnixMilli(),
+		permMu.Lock()
+		pendingPerms[callbackID] = &PermissionRequest{
+			RequestID:    req.RequestID,
+			ToolName:     req.ToolName,
+			Description:  req.Description,
+			InputPreview: req.InputPreview,
+			TgMsgID:      msg.ID,
+			TgChatID:     chatID,
+			CreatedAt:    time.Now().UnixMilli(),
+		}
+		permMu.Unlock()
+
+		wsBroadcast("permission", callbackID, map[string]any{
+			"tool": req.ToolName, "preview": preview,
+			"has_suggestions": false,
+		})
 	}
-	permMu.Unlock()
 }
 
 func handlePermissionDecision(c tele.Context, allow bool) {
@@ -754,30 +1024,33 @@ func handlePermissionDecision(c tele.Context, allow bool) {
 		return
 	}
 
-	decision := "deny"
+	behavior := "deny"
+	emoji := "❌"
 	label := "Denied"
 	if allow {
-		decision = "allow"
+		behavior = "allow"
+		emoji = "✅"
 		label = "Allowed"
 	}
 
-	logf("permission-decision: tool=%s decision=%s request=%s", perm.ToolName, decision, perm.RequestID)
+	logf("permission-decision: tool=%s decision=%s request=%s", perm.ToolName, behavior, perm.RequestID)
 	writeJSON(jrpcNotification{
 		JSONRPC: "2.0",
-		Method:  "notifications/claude/permission-approval",
+		Method:  "notifications/claude/channel/permission",
 		Params: map[string]any{
-			"decision":   decision,
-			"tool_name":  perm.ToolName,
-			"session_id": perm.SessionID,
 			"request_id": perm.RequestID,
+			"behavior":   behavior,
 		},
 	})
 
-	updatedText := fmt.Sprintf("<b>Permission request</b>\n\n<b>Tool:</b> <code>%s</code>\n\n<b>Decision:</b> %s",
-		htmlEscape(perm.ToolName), label)
+	updatedText := fmt.Sprintf(
+		"%s <b>%s</b> — <code>%s</code>: %s",
+		emoji, label, htmlEscape(perm.ToolName), htmlEscape(perm.Description),
+	)
 	_, _ = bot.Edit(&tele.Message{ID: perm.TgMsgID, Chat: &tele.Chat{ID: perm.TgChatID}}, updatedText, tele.ModeHTML)
 
 	_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: label})
+	wsBroadcast("answered", callbackID, map[string]string{"result": label})
 }
 
 func pruneStalePermissions() {
@@ -787,21 +1060,18 @@ func pruneStalePermissions() {
 	for id, perm := range pendingPerms {
 		if perm.CreatedAt < cutoff {
 			delete(pendingPerms, id)
-			// Auto-deny expired requests
 			writeJSON(jrpcNotification{
 				JSONRPC: "2.0",
-				Method:  "notifications/claude/permission-approval",
+				Method:  "notifications/claude/channel/permission",
 				Params: map[string]any{
-					"decision":   "deny",
-					"tool_name":  perm.ToolName,
-					"session_id": perm.SessionID,
 					"request_id": perm.RequestID,
+					"behavior":   "deny",
 				},
 			})
 			_, _ = bot.Edit(
 				&tele.Message{ID: perm.TgMsgID, Chat: &tele.Chat{ID: perm.TgChatID}},
-				fmt.Sprintf("<b>Permission request</b>\n\n<b>Tool:</b> <code>%s</code>\n\n<b>Decision:</b> Expired (auto-denied)",
-					htmlEscape(perm.ToolName)),
+				fmt.Sprintf("⏰ <b>Expired</b> — <code>%s</code>: %s",
+					htmlEscape(perm.ToolName), htmlEscape(perm.Description)),
 				tele.ModeHTML,
 			)
 		}
@@ -815,10 +1085,11 @@ func handleInitialize(id json.RawMessage) jrpcResponse {
 		Result: map[string]any{
 			"protocolVersion": "2025-03-26",
 			"capabilities": map[string]any{
-				"tools": map[string]any{},
+				"tools":   map[string]any{},
+				"logging": map[string]any{},
 				"experimental": map[string]any{
-					"claude/channel":    map[string]any{},
-					"claude/permission": map[string]any{},
+					"claude/channel":            map[string]any{},
+					"claude/channel/permission": map[string]any{},
 				},
 			},
 			"serverInfo": map[string]any{
@@ -1158,6 +1429,38 @@ func handleInbound(msg *tele.Message, text string, downloadImage func() (string,
 	access := result.access
 	chatID := strconv.FormatInt(msg.Chat.ID, 10)
 
+	// Text waiter intercept: stop reply flow is waiting for a text message.
+	textWaiterMu.Lock()
+	waiter, hasWaiter := textWaiters[chatID]
+	textWaiterMu.Unlock()
+	if hasWaiter {
+		waiter <- text
+		return
+	}
+
+	// Permission-reply intercept: "yes xxxxx" or "no xxxxx" for a pending request.
+	// Sender is already gate()-approved so we trust the reply.
+	if m := permissionReplyRE.FindStringSubmatch(text); m != nil {
+		behavior := "deny"
+		emoji := "❌"
+		if strings.HasPrefix(strings.ToLower(m[1]), "y") {
+			behavior = "allow"
+			emoji = "✅"
+		}
+		writeJSON(jrpcNotification{
+			JSONRPC: "2.0",
+			Method:  "notifications/claude/channel/permission",
+			Params: map[string]any{
+				"request_id": strings.ToLower(m[2]),
+				"behavior":   behavior,
+			},
+		})
+		if msg.ID != 0 {
+			go setReaction(chatID, msg.ID, emoji)
+		}
+		return
+	}
+
 	// Cancel any stale draft from a previous unanswered message.
 	draftMu.Lock()
 	if oldDraft, ok := drafts[chatID]; ok {
@@ -1232,6 +1535,1168 @@ func checkApprovals() {
 	}
 }
 
+// --- Hook socket IPC ---
+
+func hookSocketPath() string {
+	return filepath.Join(stateDir, "hook.sock")
+}
+
+func startHookListener() net.Listener {
+	sockPath := hookSocketPath()
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		logf("hook socket listen failed: %v", err)
+		return nil
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go handleHookConnection(conn)
+		}
+	}()
+	return ln
+}
+
+func handleHookConnection(conn net.Conn) {
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Minute))
+
+	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 256*1024), 256*1024)
+	if !scanner.Scan() {
+		return
+	}
+
+	var req HookRequest
+	if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+		logf("hook: bad request: %v", err)
+		return
+	}
+
+	var resp any
+	switch req.ToolName {
+	case "AskUserQuestion":
+		questions := extractQuestions(req.ToolInput)
+		if len(questions) == 0 {
+			return
+		}
+		resp = handleQuestionRelay(req, questions)
+	case "Stop":
+		resp = handleStopRelay(req)
+	case "SessionStart":
+		resp = handleSessionStartRelay(req)
+	default:
+		resp = handlePermissionRelay(req)
+	}
+
+	data, _ := json.Marshal(resp)
+	conn.Write(data)
+	conn.Write([]byte("\n"))
+}
+
+func extractQuestions(toolInput map[string]any) []HookQuestion {
+	raw, ok := toolInput["questions"]
+	if !ok {
+		return nil
+	}
+	// Re-marshal and unmarshal to convert from map[string]any to typed struct.
+	data, err := json.Marshal(raw)
+	if err != nil {
+		logf("hook: failed to marshal questions: %v", err)
+		return nil
+	}
+	var questions []HookQuestion
+	if err := json.Unmarshal(data, &questions); err != nil {
+		logf("hook: failed to parse questions: %v", err)
+		return nil
+	}
+	return questions
+}
+
+func handleQuestionRelay(req HookRequest, questions []HookQuestion) any {
+	accessMu.Lock()
+	access := loadAccess()
+	accessMu.Unlock()
+
+	if len(access.AllowFrom) == 0 {
+		return nil
+	}
+	targetChatID := parseChatID(access.AllowFrom[0])
+
+	answers := map[string]any{}
+	for _, q := range questions {
+		answer := askQuestionViaTelegram(targetChatID, q)
+		if answer == "" {
+			return nil
+		}
+		answers[q.Question] = answer
+	}
+
+	return map[string]any{
+		"hookSpecificOutput": map[string]any{
+			"hookEventName": "PermissionRequest",
+			"decision": map[string]any{
+				"behavior":     "allow",
+				"updatedInput": map[string]any{"answers": answers},
+			},
+		},
+	}
+}
+
+func askQuestionViaTelegram(chatID int64, q HookQuestion) string {
+	// Format message
+	var parts []string
+	parts = append(parts, "📋 <b>Question</b>")
+	if q.Header != "" {
+		parts = append(parts, "<i>"+htmlEscape(q.Header)+"</i>")
+	}
+	parts = append(parts, "")
+	parts = append(parts, "<b>"+htmlEscape(q.Question)+"</b>")
+	parts = append(parts, "")
+	for i, opt := range q.Options {
+		line := fmt.Sprintf("%d. <b>%s</b>", i+1, htmlEscape(opt.Label))
+		if opt.Description != "" {
+			line += " — " + htmlEscape(opt.Description)
+		}
+		parts = append(parts, line)
+	}
+	text := strings.Join(parts, "\n")
+
+	// Build inline keyboard
+	callbackID := generatePairingCode()
+	var rows [][]tele.InlineButton
+	for i, opt := range q.Options {
+		label := opt.Label
+		if len(label) > 30 {
+			label = label[:28] + ".."
+		}
+		rows = append(rows, []tele.InlineButton{
+			{Unique: "qopt", Text: fmt.Sprintf("%d. %s", i+1, label), Data: fmt.Sprintf("%s:%d", callbackID, i)},
+		})
+	}
+	rows = append(rows, []tele.InlineButton{
+		{Unique: "qskip", Text: "🔧 Skip to UI", Data: callbackID},
+	})
+	markup := &tele.ReplyMarkup{InlineKeyboard: rows}
+
+	chat := &tele.Chat{ID: chatID}
+	msg, err := bot.Send(chat, text, &tele.SendOptions{
+		ParseMode:   tele.ModeHTML,
+		ReplyMarkup: markup,
+	})
+	if err != nil {
+		logf("question: failed to send: %v", err)
+		return ""
+	}
+
+	answerCh := make(chan string, 1)
+	pq := &PendingQuestion{
+		CallbackID: callbackID,
+		TgMsgID:    msg.ID,
+		TgChatID:   chatID,
+		Options:    q.Options,
+		AnswerCh:   answerCh,
+	}
+	questionMu.Lock()
+	pendingQuestions[callbackID] = pq
+	questionMu.Unlock()
+
+	opts := make([]map[string]string, len(q.Options))
+	for i, o := range q.Options {
+		opts[i] = map[string]string{"label": o.Label, "description": o.Description}
+	}
+	wsBroadcast("question", callbackID, map[string]any{
+		"question": q.Question, "header": q.Header, "options": opts,
+	})
+
+	defer func() {
+		questionMu.Lock()
+		delete(pendingQuestions, callbackID)
+		questionMu.Unlock()
+	}()
+
+	select {
+	case answer := <-answerCh:
+		return answer
+	case <-time.After(5 * time.Minute):
+		_, _ = bot.Edit(&tele.Message{ID: msg.ID, Chat: chat},
+			"⏰ <b>Question expired</b>\n\n"+htmlEscape(q.Question), tele.ModeHTML)
+		return ""
+	}
+}
+
+func handleQuestionCallback(c tele.Context, skip bool) {
+	data := c.Callback().Data
+	var callbackID string
+	var optIndex int
+
+	if skip {
+		callbackID = data
+	} else {
+		idx := strings.LastIndex(data, ":")
+		if idx < 0 {
+			_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: "Invalid callback"})
+			return
+		}
+		callbackID = data[:idx]
+		optIndex, _ = strconv.Atoi(data[idx+1:])
+	}
+
+	// Delete from map first to prevent double-tap.
+	questionMu.Lock()
+	pq, ok := pendingQuestions[callbackID]
+	if ok {
+		delete(pendingQuestions, callbackID)
+	}
+	questionMu.Unlock()
+
+	if !ok {
+		_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: "Expired or already answered."})
+		return
+	}
+
+	if skip {
+		pq.AnswerCh <- ""
+		_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: "Skipped"})
+		_, _ = bot.Edit(&tele.Message{ID: pq.TgMsgID, Chat: &tele.Chat{ID: pq.TgChatID}},
+			"🔧 <b>Delegated to UI</b>", tele.ModeHTML)
+		wsBroadcast("answered", callbackID, map[string]string{"result": "Skipped"})
+		return
+	}
+
+	if optIndex < 0 || optIndex >= len(pq.Options) {
+		pq.AnswerCh <- ""
+		_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: "Invalid option"})
+		return
+	}
+
+	answer := pq.Options[optIndex].Label
+	pq.AnswerCh <- answer
+	_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: answer})
+	_, _ = bot.Edit(&tele.Message{ID: pq.TgMsgID, Chat: &tele.Chat{ID: pq.TgChatID}},
+		fmt.Sprintf("✅ <b>Answered</b> — %s", htmlEscape(answer)), tele.ModeHTML)
+	wsBroadcast("answered", callbackID, map[string]string{"result": answer})
+}
+
+// --- Hook permission relay ---
+
+func handlePermissionRelay(req HookRequest) any {
+	accessMu.Lock()
+	access := loadAccess()
+	accessMu.Unlock()
+
+	if len(access.AllowFrom) == 0 {
+		return nil
+	}
+	targetChatID := parseChatID(access.AllowFrom[0])
+
+	// Format tool input preview
+	inputJSON, _ := json.Marshal(req.ToolInput)
+	preview := formatInputPreview(req.ToolName, string(inputJSON))
+
+	// Project label from CWD
+	project := ""
+	if req.CWD != "" {
+		project = filepath.Base(req.CWD)
+	}
+
+	callbackID := generatePairingCode()
+
+	var parts []string
+	if project != "" {
+		parts = append(parts, fmt.Sprintf("🔐 <b>Permission</b> — <i>%s</i> [<code>%s</code>]", htmlEscape(project), callbackID))
+	} else {
+		parts = append(parts, fmt.Sprintf("🔐 <b>Permission</b> [<code>%s</code>]", callbackID))
+	}
+	parts = append(parts, "")
+	parts = append(parts, fmt.Sprintf("<b>%s</b>", htmlEscape(req.ToolName)))
+	if preview != "" {
+		parts = append(parts, "<code>"+htmlEscape(preview)+"</code>")
+	}
+	text := strings.Join(parts, "\n")
+
+	// Build inline keyboard
+	var rows [][]tele.InlineButton
+	rows = append(rows, []tele.InlineButton{
+		{Unique: "hook_allow", Text: "✅ Allow", Data: callbackID},
+		{Unique: "hook_deny", Text: "❌ Deny", Data: callbackID},
+	})
+	if len(req.PermissionSuggestions) > 0 {
+		rows = append(rows, []tele.InlineButton{
+			{Unique: "hook_allow_all", Text: "🔓 Allow All", Data: callbackID},
+			{Unique: "hook_skip", Text: "🔧 Skip to UI", Data: callbackID},
+		})
+	} else {
+		rows = append(rows, []tele.InlineButton{
+			{Unique: "hook_skip", Text: "🔧 Skip to UI", Data: callbackID},
+		})
+	}
+	markup := &tele.ReplyMarkup{InlineKeyboard: rows}
+
+	chat := &tele.Chat{ID: targetChatID}
+	msg, err := bot.Send(chat, text, &tele.SendOptions{
+		ParseMode:   tele.ModeHTML,
+		ReplyMarkup: markup,
+	})
+	if err != nil {
+		logf("hook-permission: failed to send: %v", err)
+		return nil
+	}
+
+	answerCh := make(chan *HookPermissionAnswer, 1)
+	hp := &PendingHookPermission{
+		CallbackID:            callbackID,
+		TgMsgID:               msg.ID,
+		TgChatID:              targetChatID,
+		ToolName:              req.ToolName,
+		Preview:               preview,
+		SessionID:             req.SessionID,
+		PermissionSuggestions: req.PermissionSuggestions,
+		AnswerCh:              answerCh,
+	}
+	hookPermMu.Lock()
+	pendingHookPerms[callbackID] = hp
+	hookPermMu.Unlock()
+
+	wsBroadcast("permission", callbackID, map[string]any{
+		"tool": req.ToolName, "preview": preview, "project": project,
+		"has_suggestions": len(req.PermissionSuggestions) > 0,
+	})
+
+	defer func() {
+		hookPermMu.Lock()
+		delete(pendingHookPerms, callbackID)
+		hookPermMu.Unlock()
+	}()
+
+	select {
+	case answer := <-answerCh:
+		if answer == nil || answer.Behavior == "" {
+			return nil
+		}
+		decision := map[string]any{"behavior": answer.Behavior}
+		if answer.Behavior == "deny" {
+			decision["message"] = "Denied via Telegram"
+		}
+		if answer.UpdatedPermissions != nil {
+			decision["updatedPermissions"] = answer.UpdatedPermissions
+		}
+		return map[string]any{
+			"hookSpecificOutput": map[string]any{
+				"hookEventName": "PermissionRequest",
+				"decision":      decision,
+			},
+		}
+	case <-time.After(5 * time.Minute):
+		_, _ = bot.Edit(&tele.Message{ID: msg.ID, Chat: chat},
+			fmt.Sprintf("⏰ <b>Expired</b> — %s", htmlEscape(req.ToolName)), tele.ModeHTML)
+		return nil
+	}
+}
+
+func handleHookPermCallback(c tele.Context, behavior string, includePerms bool) {
+	callbackID := c.Callback().Data
+
+	// Delete from map first to prevent double-tap.
+	hookPermMu.Lock()
+	hp, ok := pendingHookPerms[callbackID]
+	if ok {
+		delete(pendingHookPerms, callbackID)
+	}
+	hookPermMu.Unlock()
+
+	if !ok {
+		_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: "Expired or already handled."})
+		return
+	}
+
+	answer := &HookPermissionAnswer{Behavior: behavior}
+	if includePerms && len(hp.PermissionSuggestions) > 0 {
+		answer.UpdatedPermissions = hp.PermissionSuggestions
+	}
+
+	hp.AnswerCh <- answer
+
+	emoji := "🔧"
+	label := "Skipped"
+	switch behavior {
+	case "allow":
+		if includePerms {
+			emoji = "🔓"
+			label = "Allowed All"
+		} else {
+			emoji = "✅"
+			label = "Allowed"
+		}
+	case "deny":
+		emoji = "❌"
+		label = "Denied"
+	}
+
+	_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: label})
+	_, _ = bot.Edit(&tele.Message{ID: hp.TgMsgID, Chat: &tele.Chat{ID: hp.TgChatID}},
+		fmt.Sprintf("%s <b>%s</b> — <code>%s</code>", emoji, label, htmlEscape(hp.ToolName)), tele.ModeHTML)
+	wsBroadcast("answered", callbackID, map[string]string{"result": label})
+	dbSaveEvent(hp.SessionID, "permission", hp.ToolName, hp.Preview, label)
+}
+
+// --- Stop relay ---
+
+type PendingStop struct {
+	CallbackID string
+	TgMsgID    int
+	TgChatID   int64
+	AnswerCh   chan *StopAnswer
+}
+
+type StopAnswer struct {
+	Reply string // non-empty = inject as user message (exit 2)
+	// empty Reply = finish (exit 0)
+}
+
+var (
+	stopMu       sync.Mutex
+	pendingStops = map[string]*PendingStop{}
+)
+
+func handleStopRelay(req HookRequest) any {
+	// Always persist session end.
+	if req.SessionID != "" {
+		dbEndSession(req.SessionID, "stopped")
+		wsBroadcast("session_end", req.SessionID, nil)
+	}
+
+	// In local mode, just persist — don't send to Telegram or wait.
+	if readMode() != "remote" {
+		return map[string]any{}
+	}
+
+	accessMu.Lock()
+	access := loadAccess()
+	accessMu.Unlock()
+
+	if len(access.AllowFrom) == 0 {
+		return map[string]any{}
+	}
+	targetChatID := parseChatID(access.AllowFrom[0])
+
+	project := ""
+	if req.CWD != "" {
+		project = filepath.Base(req.CWD)
+	}
+
+	var parts []string
+	if project != "" {
+		parts = append(parts, fmt.Sprintf("🛑 <b>Session stopped</b> — <i>%s</i>", htmlEscape(project)))
+	} else {
+		parts = append(parts, "🛑 <b>Session stopped</b>")
+	}
+	parts = append(parts, "")
+	parts = append(parts, "Reply to continue or finish the session.")
+	text := strings.Join(parts, "\n")
+
+	callbackID := generatePairingCode()
+	markup := &tele.ReplyMarkup{
+		InlineKeyboard: [][]tele.InlineButton{
+			{
+				{Unique: "stop_reply", Text: "💬 Reply", Data: callbackID},
+				{Unique: "stop_finish", Text: "✅ Finish", Data: callbackID},
+			},
+		},
+	}
+
+	chat := &tele.Chat{ID: targetChatID}
+	msg, err := bot.Send(chat, text, &tele.SendOptions{
+		ParseMode:   tele.ModeHTML,
+		ReplyMarkup: markup,
+	})
+	if err != nil {
+		logf("stop-relay: failed to send: %v", err)
+		return nil
+	}
+
+	answerCh := make(chan *StopAnswer, 1)
+	ps := &PendingStop{
+		CallbackID: callbackID,
+		TgMsgID:    msg.ID,
+		TgChatID:   targetChatID,
+		AnswerCh:   answerCh,
+	}
+	stopMu.Lock()
+	pendingStops[callbackID] = ps
+	stopMu.Unlock()
+
+	wsBroadcast("stop", callbackID, map[string]string{"project": project})
+
+	defer func() {
+		stopMu.Lock()
+		delete(pendingStops, callbackID)
+		stopMu.Unlock()
+	}()
+
+	select {
+	case answer := <-answerCh:
+		if answer != nil && answer.Reply != "" {
+			return map[string]string{"reply": answer.Reply}
+		}
+		return map[string]any{}
+	case <-time.After(6 * time.Hour):
+		_, _ = bot.Edit(&tele.Message{ID: msg.ID, Chat: chat},
+			"⏰ <b>Stop hook expired</b>", tele.ModeHTML)
+		return map[string]any{}
+	}
+}
+
+func handleStopReplyButton(c tele.Context) {
+	callbackID := c.Callback().Data
+
+	stopMu.Lock()
+	ps, ok := pendingStops[callbackID]
+	stopMu.Unlock()
+
+	if !ok {
+		_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: "Expired or already handled."})
+		return
+	}
+
+	_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: "Send your reply..."})
+
+	// Update buttons to show waiting state
+	_, _ = bot.Edit(&tele.Message{ID: ps.TgMsgID, Chat: &tele.Chat{ID: ps.TgChatID}},
+		"🛑 <b>Session stopped</b>\n\n⏳ Waiting for your reply...", tele.ModeHTML)
+
+	// Wait for the next text message from this chat via a dedicated channel.
+	// Register a text waiter that handleInbound will check.
+	replyCh := make(chan string, 1)
+	chatID := strconv.FormatInt(ps.TgChatID, 10)
+	textWaiterMu.Lock()
+	textWaiters[chatID] = replyCh
+	textWaiterMu.Unlock()
+
+	defer func() {
+		textWaiterMu.Lock()
+		delete(textWaiters, chatID)
+		textWaiterMu.Unlock()
+	}()
+
+	select {
+	case reply := <-replyCh:
+		// Delete from pending so Finish button won't work after reply.
+		stopMu.Lock()
+		delete(pendingStops, callbackID)
+		stopMu.Unlock()
+
+		ps.AnswerCh <- &StopAnswer{Reply: reply}
+
+		short := reply
+		if len(short) > 30 {
+			short = short[:30] + "..."
+		}
+		_, _ = bot.Edit(&tele.Message{ID: ps.TgMsgID, Chat: &tele.Chat{ID: ps.TgChatID}},
+			fmt.Sprintf("💬 <b>Replied</b> — %s", htmlEscape(short)), tele.ModeHTML)
+		wsBroadcast("answered", callbackID, map[string]string{"result": "Replied"})
+	case <-time.After(5 * time.Minute):
+		_, _ = bot.Edit(&tele.Message{ID: ps.TgMsgID, Chat: &tele.Chat{ID: ps.TgChatID}},
+			"⏰ <b>Reply timed out</b>", tele.ModeHTML)
+		stopMu.Lock()
+		delete(pendingStops, callbackID)
+		stopMu.Unlock()
+		ps.AnswerCh <- &StopAnswer{}
+		wsBroadcast("answered", callbackID, map[string]string{"result": "Timed out"})
+	}
+}
+
+func handleStopFinishButton(c tele.Context) {
+	callbackID := c.Callback().Data
+
+	stopMu.Lock()
+	ps, ok := pendingStops[callbackID]
+	if ok {
+		delete(pendingStops, callbackID)
+	}
+	stopMu.Unlock()
+
+	if !ok {
+		_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: "Expired or already handled."})
+		return
+	}
+
+	ps.AnswerCh <- &StopAnswer{}
+	_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: "Finished"})
+	_, _ = bot.Edit(&tele.Message{ID: ps.TgMsgID, Chat: &tele.Chat{ID: ps.TgChatID}},
+		"✅ <b>Session finished</b>", tele.ModeHTML)
+	wsBroadcast("answered", callbackID, map[string]string{"result": "Finished"})
+}
+
+// Text waiters: stop reply flow registers a channel for a chat ID,
+// handleInbound checks and diverts text there instead of forwarding to MCP.
+var (
+	textWaiterMu sync.Mutex
+	textWaiters  = map[string]chan string{}
+)
+
+// --- HTTP Dashboard ---
+
+func generateToken() string {
+	buf := make([]byte, 16)
+	rand.Read(buf)
+	return hex.EncodeToString(buf)
+}
+
+func startDashboard() {
+	dashToken = generateToken()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/", handleDashboardPage)
+	mux.HandleFunc("/ws", handleWS)
+	mux.HandleFunc("/api/state", authWrap(handleAPIState))
+	mux.HandleFunc("/api/callback", authWrap(handleAPICallback))
+	mux.HandleFunc("/api/mode", authWrap(handleAPIMode))
+	mux.HandleFunc("/api/archive", authWrap(handleAPIArchive))
+	mux.HandleFunc("/api/events", authWrap(handleAPIEvents))
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		logf("dashboard: listen failed: %v", err)
+		return
+	}
+	addr := ln.Addr().String()
+	dashURL := fmt.Sprintf("http://%s?token=%s", addr, dashToken)
+	logf("dashboard: %s", dashURL)
+
+	// Write port file so other tools (sonar) can discover us.
+	_ = os.WriteFile(filepath.Join(stateDir, "http.port"), []byte(addr+"\n"), 0600)
+
+	go func() { _ = http.Serve(ln, mux) }()
+
+	// Send login link to Telegram after bot is ready.
+	go func() {
+		time.Sleep(2 * time.Second)
+		accessMu.Lock()
+		access := loadAccess()
+		accessMu.Unlock()
+		for _, uid := range access.AllowFrom {
+			chat := &tele.Chat{ID: parseChatID(uid)}
+			_, _ = bot.Send(chat, fmt.Sprintf("🖥 Dashboard: %s", dashURL))
+		}
+	}()
+}
+
+func authWrap(handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if c, err := r.Cookie("cc-tg-auth"); err == nil && c.Value == dashToken {
+			handler(w, r)
+			return
+		}
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	}
+}
+
+func handleDashboardPage(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	if t := r.URL.Query().Get("token"); t == dashToken {
+		http.SetCookie(w, &http.Cookie{
+			Name: "cc-tg-auth", Value: dashToken, Path: "/",
+			HttpOnly: true, MaxAge: 30 * 24 * 3600,
+		})
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	if c, err := r.Cookie("cc-tg-auth"); err != nil || c.Value != dashToken {
+		http.Error(w, "Unauthorized — use the login link from the terminal", http.StatusUnauthorized)
+		return
+	}
+	data, _ := dashboardHTML.ReadFile("web/index.html")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Write(data)
+}
+
+func handleWS(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie("cc-tg-auth"); err != nil || c.Value != dashToken {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	wsClientsMu.Lock()
+	wsClients[conn] = true
+	wsClientsMu.Unlock()
+
+	defer func() {
+		wsClientsMu.Lock()
+		delete(wsClients, conn)
+		wsClientsMu.Unlock()
+		conn.Close()
+	}()
+
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			break
+		}
+	}
+}
+
+func wsBroadcast(eventType, id string, data any) {
+	msg, _ := json.Marshal(map[string]any{"type": eventType, "id": id, "data": data})
+	wsClientsMu.Lock()
+	defer wsClientsMu.Unlock()
+	for conn := range wsClients {
+		if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+			conn.Close()
+			delete(wsClients, conn)
+		}
+	}
+}
+
+func handleAPIState(w http.ResponseWriter, r *http.Request) {
+	active := dbActiveSessions()
+	sessions := map[string]*SessionRecord{}
+	for i := range active {
+		sessions[active[i].ID] = &active[i]
+	}
+	recent := dbRecentSessions(20)
+
+	pending := map[string]any{}
+	hookPermMu.Lock()
+	for id, hp := range pendingHookPerms {
+		inputJSON, _ := json.Marshal(map[string]any{}) // placeholder
+		preview := formatInputPreview(hp.ToolName, string(inputJSON))
+		pending[id] = map[string]any{
+			"type": "permission", "id": id, "tool": hp.ToolName,
+			"preview": preview, "has_suggestions": len(hp.PermissionSuggestions) > 0,
+		}
+	}
+	hookPermMu.Unlock()
+
+	questionMu.Lock()
+	for id, pq := range pendingQuestions {
+		opts := make([]map[string]string, len(pq.Options))
+		for i, o := range pq.Options {
+			opts[i] = map[string]string{"label": o.Label, "description": o.Description}
+		}
+		pending[id] = map[string]any{
+			"type": "question", "id": id, "options": opts,
+		}
+	}
+	questionMu.Unlock()
+
+	stopMu.Lock()
+	for id := range pendingStops {
+		pending[id] = map[string]any{"type": "stop", "id": id}
+	}
+	stopMu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"mode": readMode(), "sessions": sessions, "pending": pending, "recent": recent,
+	})
+}
+
+func handleAPICallback(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID          string `json:"id"`
+		Action      string `json:"action"`
+		OptionIndex int    `json:"option_index"`
+		Text        string `json:"text"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad JSON", http.StatusBadRequest)
+		return
+	}
+
+	result, err := dispatchWebCallback(req.ID, req.Action, req.OptionIndex, req.Text)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"result": result})
+}
+
+func dispatchWebCallback(id, action string, optIdx int, text string) (string, error) {
+	// Check hook permissions
+	hookPermMu.Lock()
+	if hp, ok := pendingHookPerms[id]; ok {
+		delete(pendingHookPerms, id)
+		hookPermMu.Unlock()
+		answer := &HookPermissionAnswer{}
+		label := "Skipped"
+		emoji := "🔧"
+		switch action {
+		case "allow":
+			answer.Behavior = "allow"
+			label = "Allowed"
+			emoji = "✅"
+		case "deny":
+			answer.Behavior = "deny"
+			label = "Denied"
+			emoji = "❌"
+		case "allow_all":
+			answer.Behavior = "allow"
+			answer.UpdatedPermissions = hp.PermissionSuggestions
+			label = "Allowed All"
+			emoji = "🔓"
+		}
+		hp.AnswerCh <- answer
+		_, _ = bot.Edit(&tele.Message{ID: hp.TgMsgID, Chat: &tele.Chat{ID: hp.TgChatID}},
+			fmt.Sprintf("%s <b>%s</b> — <code>%s</code>", emoji, label, htmlEscape(hp.ToolName)), tele.ModeHTML)
+		wsBroadcast("answered", id, map[string]string{"result": label})
+		dbSaveEvent(hp.SessionID, "permission", hp.ToolName, hp.Preview, label)
+		return label, nil
+	}
+	hookPermMu.Unlock()
+
+	// Check questions
+	questionMu.Lock()
+	if pq, ok := pendingQuestions[id]; ok {
+		delete(pendingQuestions, id)
+		questionMu.Unlock()
+		if action == "qskip" {
+			pq.AnswerCh <- ""
+			_, _ = bot.Edit(&tele.Message{ID: pq.TgMsgID, Chat: &tele.Chat{ID: pq.TgChatID}},
+				"🔧 <b>Delegated to UI</b>", tele.ModeHTML)
+			wsBroadcast("answered", id, map[string]string{"result": "Skipped"})
+			return "Skipped", nil
+		}
+		if optIdx >= 0 && optIdx < len(pq.Options) {
+			answer := pq.Options[optIdx].Label
+			pq.AnswerCh <- answer
+			_, _ = bot.Edit(&tele.Message{ID: pq.TgMsgID, Chat: &tele.Chat{ID: pq.TgChatID}},
+				fmt.Sprintf("✅ <b>Answered</b> — %s", htmlEscape(answer)), tele.ModeHTML)
+			wsBroadcast("answered", id, map[string]string{"result": answer})
+			return answer, nil
+		}
+		pq.AnswerCh <- ""
+		return "Invalid option", nil
+	}
+	questionMu.Unlock()
+
+	// Check stops
+	stopMu.Lock()
+	if ps, ok := pendingStops[id]; ok {
+		if action == "finish" {
+			delete(pendingStops, id)
+			stopMu.Unlock()
+			ps.AnswerCh <- &StopAnswer{}
+			_, _ = bot.Edit(&tele.Message{ID: ps.TgMsgID, Chat: &tele.Chat{ID: ps.TgChatID}},
+				"✅ <b>Session finished</b>", tele.ModeHTML)
+			wsBroadcast("answered", id, map[string]string{"result": "Finished"})
+			return "Finished", nil
+		}
+		if action == "reply" && text != "" {
+			delete(pendingStops, id)
+			stopMu.Unlock()
+			ps.AnswerCh <- &StopAnswer{Reply: text}
+			short := text
+			if len(short) > 30 {
+				short = short[:30] + "..."
+			}
+			_, _ = bot.Edit(&tele.Message{ID: ps.TgMsgID, Chat: &tele.Chat{ID: ps.TgChatID}},
+				fmt.Sprintf("💬 <b>Replied</b> — %s", htmlEscape(short)), tele.ModeHTML)
+			wsBroadcast("answered", id, map[string]string{"result": "Replied"})
+			return "Replied", nil
+		}
+		stopMu.Unlock()
+		return "", fmt.Errorf("invalid stop action")
+	}
+	stopMu.Unlock()
+
+	// Check MCP channel permissions
+	permMu.Lock()
+	if pp, ok := pendingPerms[id]; ok {
+		delete(pendingPerms, id)
+		permMu.Unlock()
+		behavior := "deny"
+		label := "Denied"
+		emoji := "❌"
+		if action == "allow" {
+			behavior = "allow"
+			label = "Allowed"
+			emoji = "✅"
+		}
+		writeJSON(jrpcNotification{
+			JSONRPC: "2.0",
+			Method:  "notifications/claude/channel/permission",
+			Params:  map[string]any{"request_id": pp.RequestID, "behavior": behavior},
+		})
+		_, _ = bot.Edit(&tele.Message{ID: pp.TgMsgID, Chat: &tele.Chat{ID: pp.TgChatID}},
+			fmt.Sprintf("%s <b>%s</b> — <code>%s</code>", emoji, label, htmlEscape(pp.ToolName)), tele.ModeHTML)
+		wsBroadcast("answered", id, map[string]string{"result": label})
+		return label, nil
+	}
+	permMu.Unlock()
+
+	return "", fmt.Errorf("not found")
+}
+
+func handleAPIArchive(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == "" {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if err := dbArchiveSession(req.ID); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"result": "archived"})
+}
+
+func handleAPIEvents(w http.ResponseWriter, r *http.Request) {
+	sid := r.URL.Query().Get("session_id")
+	if sid == "" {
+		http.Error(w, "session_id required", http.StatusBadRequest)
+		return
+	}
+	events := dbSessionEvents(sid)
+	if events == nil {
+		events = []EventRecord{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(events)
+}
+
+func handleAPIMode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	if readMode() == "remote" {
+		writeMode("local")
+	} else {
+		writeMode("remote")
+	}
+	mode := readMode()
+	wsBroadcast("mode", "", mode)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"mode": mode})
+}
+
+// --- SessionStart hook ---
+
+func handleSessionStartRelay(req HookRequest) any {
+	sessionID := req.SessionID
+	if sessionID == "" {
+		if sid, ok := req.ToolInput["session_id"].(string); ok {
+			sessionID = sid
+		}
+	}
+	if sessionID == "" {
+		sessionID = fmt.Sprintf("unknown-%d", time.Now().UnixMilli())
+	}
+	logf("session-start: id=%s cwd=%s", sessionID, req.CWD)
+	cwd := req.CWD
+	project := ""
+	if cwd != "" {
+		project = filepath.Base(cwd)
+	}
+
+	sess := &SessionRecord{
+		ID:        sessionID,
+		CWD:       cwd,
+		Project:   project,
+		StartedAt: time.Now().UTC().Format(time.RFC3339),
+		Status:    "active",
+	}
+	dbSaveSession(sess)
+	wsBroadcast("session", sessionID, sess)
+
+	if readMode() == "remote" {
+		accessMu.Lock()
+		access := loadAccess()
+		accessMu.Unlock()
+		text := fmt.Sprintf("🚀 <b>New session</b> — <i>%s</i>", htmlEscape(project))
+		for _, uid := range access.AllowFrom {
+			chat := &tele.Chat{ID: parseChatID(uid)}
+			_, _ = bot.Send(chat, text, tele.ModeHTML)
+		}
+	}
+
+	modeStr := readMode()
+	return map[string]any{
+		"hookSpecificOutput": map[string]any{
+			"additionalContext": fmt.Sprintf("Telegram channel is active (mode: %s). Project: %s", modeStr, project),
+		},
+	}
+}
+
+// --- Hook CLI mode ---
+
+func readMode() string {
+	data, err := os.ReadFile(filepath.Join(stateDir, "mode"))
+	if err != nil {
+		return "local"
+	}
+	mode := strings.TrimSpace(string(data))
+	if mode == "remote" || mode == "local" {
+		return mode
+	}
+	return "local"
+}
+
+func writeMode(mode string) {
+	_ = os.MkdirAll(stateDir, 0700)
+	_ = os.WriteFile(filepath.Join(stateDir, "mode"), []byte(mode+"\n"), 0600)
+}
+
+func modeCommand(args []string) {
+	if len(args) == 0 {
+		fmt.Println(readMode())
+		return
+	}
+	switch args[0] {
+	case "remote", "on":
+		writeMode("remote")
+		fmt.Println("remote")
+	case "local", "off":
+		writeMode("local")
+		fmt.Println("local")
+	case "toggle":
+		if readMode() == "remote" {
+			writeMode("local")
+			fmt.Println("local")
+		} else {
+			writeMode("remote")
+			fmt.Println("remote")
+		}
+	case "status":
+		fmt.Println(readMode())
+	default:
+		fmt.Fprintf(os.Stderr, "usage: cc-telegram mode [remote|local|toggle|on|off|status]\n")
+		os.Exit(1)
+	}
+}
+
+func stopHookMode() {
+	data, err := io.ReadAll(os.Stdin)
+	if err != nil || len(data) == 0 {
+		os.Exit(0)
+	}
+
+	sockPath := hookSocketPath()
+	conn, err := net.DialTimeout("unix", sockPath, 5*time.Second)
+	if err != nil {
+		os.Exit(0)
+	}
+	defer conn.Close()
+	// Stop hooks can wait a long time for user reply.
+	conn.SetDeadline(time.Now().Add(6 * time.Hour))
+
+	// Wrap as a hook request with tool_name "Stop"
+	var raw map[string]any
+	_ = json.Unmarshal(data, &raw)
+	raw["tool_name"] = "Stop"
+	wrapped, _ := json.Marshal(raw)
+	conn.Write(wrapped)
+	conn.Write([]byte("\n"))
+
+	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 64*1024), 64*1024)
+	if scanner.Scan() {
+		line := scanner.Text()
+		if line == "" || line == "null" || line == "{}" {
+			os.Exit(0)
+		}
+		// Check for reply injection (exit 2 + stderr)
+		var resp map[string]any
+		if err := json.Unmarshal([]byte(line), &resp); err == nil {
+			if reply, ok := resp["reply"].(string); ok && reply != "" {
+				fmt.Fprint(os.Stderr, reply)
+				os.Exit(2)
+			}
+		}
+		os.Stdout.Write([]byte(line))
+	}
+}
+
+func sessionHookMode() {
+	data, err := io.ReadAll(os.Stdin)
+	if err != nil || len(data) == 0 {
+		os.Exit(0)
+	}
+	fmt.Fprintf(os.Stderr, "session hook: raw input: %s\n", string(data))
+
+	sockPath := hookSocketPath()
+	conn, err := net.DialTimeout("unix", sockPath, 5*time.Second)
+	if err != nil {
+		os.Exit(0)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	var raw map[string]any
+	_ = json.Unmarshal(data, &raw)
+	raw["tool_name"] = "SessionStart"
+	wrapped, _ := json.Marshal(raw)
+	conn.Write(wrapped)
+	conn.Write([]byte("\n"))
+
+	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 64*1024), 64*1024)
+	if scanner.Scan() {
+		line := scanner.Text()
+		if line != "" && line != "null" {
+			os.Stdout.Write([]byte(line))
+		}
+	}
+}
+
+func hookMode() {
+	// In local mode, exit immediately — CC falls through to terminal prompt.
+	if readMode() != "remote" {
+		os.Exit(0)
+	}
+
+	data, err := io.ReadAll(os.Stdin)
+	if err != nil || len(data) == 0 {
+		os.Exit(0)
+	}
+
+	sockPath := hookSocketPath()
+	conn, err := net.DialTimeout("unix", sockPath, 5*time.Second)
+	if err != nil {
+		// Server not running — fall through to Claude UI
+		os.Exit(0)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Minute))
+
+	conn.Write(data)
+	conn.Write([]byte("\n"))
+
+	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 64*1024), 64*1024)
+	if scanner.Scan() {
+		line := scanner.Text()
+		if line != "" && line != "null" {
+			os.Stdout.Write([]byte(line))
+		}
+	}
+}
+
 // --- Main ---
 
 func main() {
@@ -1246,8 +2711,27 @@ func main() {
 	envFile = filepath.Join(stateDir, ".env")
 	inboxDir = filepath.Join(stateDir, "inbox")
 
+	// Hook CLI mode — thin socket client, no lock needed
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "hook":
+			hookMode()
+			return
+		case "stop":
+			stopHookMode()
+			return
+		case "session":
+			sessionHookMode()
+			return
+		case "mode":
+			modeCommand(os.Args[2:])
+			return
+		}
+	}
+
 	acquireLock()
 	_ = os.MkdirAll(stateDir, 0700)
+	initSessionDB()
 	loadEnvFile()
 
 	token := os.Getenv("TELEGRAM_BOT_TOKEN")
@@ -1279,6 +2763,50 @@ func main() {
 	}
 	botUsername = bot.Me.Username
 	logf("polling as @%s", botUsername)
+
+	bot.Handle("/mode", func(c tele.Context) error {
+		// Only allowlisted users can toggle mode.
+		if c.Sender() == nil {
+			return nil
+		}
+		senderID := strconv.FormatInt(c.Sender().ID, 10)
+		accessMu.Lock()
+		access := loadAccess()
+		accessMu.Unlock()
+		allowed := false
+		for _, id := range access.AllowFrom {
+			if id == senderID {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return nil
+		}
+
+		arg := strings.TrimSpace(c.Message().Payload)
+		switch arg {
+		case "remote", "on":
+			writeMode("remote")
+			_, _ = bot.Send(c.Chat(), "Mode: <b>remote</b> — permissions go to Telegram", tele.ModeHTML)
+		case "local", "off":
+			writeMode("local")
+			_, _ = bot.Send(c.Chat(), "Mode: <b>local</b> — permissions go to terminal", tele.ModeHTML)
+		case "toggle", "":
+			if readMode() == "remote" {
+				writeMode("local")
+				_, _ = bot.Send(c.Chat(), "Mode: <b>local</b> — permissions go to terminal", tele.ModeHTML)
+			} else {
+				writeMode("remote")
+				_, _ = bot.Send(c.Chat(), "Mode: <b>remote</b> — permissions go to Telegram", tele.ModeHTML)
+			}
+		case "status":
+			_, _ = bot.Send(c.Chat(), fmt.Sprintf("Mode: <b>%s</b>", readMode()), tele.ModeHTML)
+		default:
+			_, _ = bot.Send(c.Chat(), "Usage: /mode [remote|local|toggle|status]")
+		}
+		return nil
+	})
 
 	bot.Handle(tele.OnText, func(c tele.Context) error {
 		handleInbound(c.Message(), c.Text(), nil)
@@ -1388,6 +2916,38 @@ func main() {
 		handlePermissionDecision(c, false)
 		return nil
 	})
+	bot.Handle(&tele.InlineButton{Unique: "qopt"}, func(c tele.Context) error {
+		handleQuestionCallback(c, false)
+		return nil
+	})
+	bot.Handle(&tele.InlineButton{Unique: "qskip"}, func(c tele.Context) error {
+		handleQuestionCallback(c, true)
+		return nil
+	})
+	bot.Handle(&tele.InlineButton{Unique: "hook_allow"}, func(c tele.Context) error {
+		handleHookPermCallback(c, "allow", false)
+		return nil
+	})
+	bot.Handle(&tele.InlineButton{Unique: "hook_deny"}, func(c tele.Context) error {
+		handleHookPermCallback(c, "deny", false)
+		return nil
+	})
+	bot.Handle(&tele.InlineButton{Unique: "hook_allow_all"}, func(c tele.Context) error {
+		handleHookPermCallback(c, "allow", true)
+		return nil
+	})
+	bot.Handle(&tele.InlineButton{Unique: "hook_skip"}, func(c tele.Context) error {
+		handleHookPermCallback(c, "", false)
+		return nil
+	})
+	bot.Handle(&tele.InlineButton{Unique: "stop_reply"}, func(c tele.Context) error {
+		handleStopReplyButton(c)
+		return nil
+	})
+	bot.Handle(&tele.InlineButton{Unique: "stop_finish"}, func(c tele.Context) error {
+		handleStopFinishButton(c)
+		return nil
+	})
 
 	if !staticMode {
 		go func() {
@@ -1399,6 +2959,9 @@ func main() {
 			}
 		}()
 	}
+
+	hookLn := startHookListener()
+	startDashboard()
 
 	go bot.Start()
 
@@ -1412,6 +2975,10 @@ func main() {
 	select {
 	case <-sig:
 	case <-done:
+	}
+	if hookLn != nil {
+		hookLn.Close()
+		_ = os.Remove(hookSocketPath())
 	}
 	bot.Stop()
 }
