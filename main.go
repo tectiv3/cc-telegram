@@ -2553,9 +2553,7 @@ func handleSessionStartRelay(req HookRequest) any {
 
 	modeStr := readMode()
 	return map[string]any{
-		"hookSpecificOutput": map[string]any{
-			"additionalContext": fmt.Sprintf("Telegram channel is active (mode: %s). Project: %s", modeStr, project),
-		},
+		"systemMessage": fmt.Sprintf("Telegram channel is active (mode: %s). Project: %s", modeStr, project),
 	}
 }
 
