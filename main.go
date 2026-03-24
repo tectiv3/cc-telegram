@@ -2524,6 +2524,13 @@ func handleSessionStartRelay(req HookRequest) any {
 		sessionID = fmt.Sprintf("unknown-%d", time.Now().UnixMilli())
 	}
 	logf("session-start: id=%s cwd=%s", sessionID, req.CWD)
+
+	// First session after server start is "ours" (the watcher).
+	if readMySession() == "" {
+		writeMySession(sessionID)
+		logf("session-start: captured mySession=%s", sessionID)
+	}
+
 	cwd := req.CWD
 	project := ""
 	if cwd != "" {
@@ -2574,6 +2581,18 @@ func readMode() string {
 func writeMode(mode string) {
 	_ = os.MkdirAll(stateDir, 0700)
 	_ = os.WriteFile(filepath.Join(stateDir, "mode"), []byte(mode+"\n"), 0600)
+}
+
+func readMySession() string {
+	data, err := os.ReadFile(filepath.Join(stateDir, "my_session"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func writeMySession(id string) {
+	_ = os.WriteFile(filepath.Join(stateDir, "my_session"), []byte(id+"\n"), 0600)
 }
 
 func modeCommand(args []string) {
@@ -2679,14 +2698,21 @@ func sessionHookMode() {
 }
 
 func hookMode() {
-	// In local mode, exit immediately — CC falls through to terminal prompt.
-	if readMode() != "remote" {
-		os.Exit(0)
-	}
-
 	data, err := io.ReadAll(os.Stdin)
 	if err != nil || len(data) == 0 {
 		os.Exit(0)
+	}
+
+	// In local mode, only relay AskUserQuestion from our own session.
+	if readMode() != "remote" {
+		var peek HookRequest
+		if json.Unmarshal(data, &peek) != nil {
+			os.Exit(0)
+		}
+		myID := readMySession()
+		if myID == "" || peek.SessionID != myID || peek.ToolName != "AskUserQuestion" {
+			os.Exit(0)
+		}
 	}
 
 	sockPath := hookSocketPath()
@@ -2995,5 +3021,6 @@ func main() {
 		hookLn.Close()
 		_ = os.Remove(hookSocketPath())
 	}
+	_ = os.Remove(filepath.Join(stateDir, "my_session"))
 	bot.Stop()
 }
