@@ -125,13 +125,17 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 func wsBroadcast(eventType, id string, data any) {
 	msg, _ := json.Marshal(map[string]any{"type": eventType, "id": id, "data": data})
 	wsClientsMu.Lock()
-	defer wsClientsMu.Unlock()
+	var failed []*websocket.Conn
 	for conn := range wsClients {
 		if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
-			conn.Close()
-			delete(wsClients, conn)
+			failed = append(failed, conn)
 		}
 	}
+	for _, conn := range failed {
+		delete(wsClients, conn)
+	}
+	wsClientsMu.Unlock()
+	// Let handleWS's defer handle conn.Close()
 }
 
 func handleAPIState(w http.ResponseWriter, r *http.Request) {

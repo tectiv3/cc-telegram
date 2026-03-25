@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"unicode/utf16"
 
@@ -19,12 +20,12 @@ import (
 
 // --- Logging ---
 
-var mcpReady bool
+var mcpReady atomic.Bool
 
 func logf(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	fmt.Fprintf(os.Stderr, "telegram channel: %s\n", msg)
-	if mcpReady {
+	if mcpReady.Load() {
 		writeJSON(jrpcNotification{
 			JSONRPC: "2.0",
 			Method:  "notifications/message",
@@ -46,8 +47,20 @@ func loadEnvFile() {
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimRight(line, "\r")
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		// Strip "export " prefix
+		line = strings.TrimPrefix(line, "export ")
 		if idx := strings.Index(line, "="); idx > 0 {
 			key, val := line[:idx], line[idx+1:]
+			// Strip inline comments (unquoted)
+			if val == "" || (val[0] != '"' && val[0] != '\'') {
+				if ci := strings.Index(val, " #"); ci >= 0 {
+					val = strings.TrimSpace(val[:ci])
+				}
+			}
 			val = strings.Trim(val, `"'`)
 			if _, exists := os.LookupEnv(key); !exists {
 				os.Setenv(key, val)

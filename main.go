@@ -148,6 +148,11 @@ func main() {
 		_ = os.Remove(filepath.Join(stateDir, "single_user"))
 	}
 	initSessionDB()
+	defer func() {
+		if sessDB != nil {
+			sessDB.Close()
+		}
+	}()
 	loadEnvFile()
 
 	token := os.Getenv("TELEGRAM_BOT_TOKEN")
@@ -366,13 +371,19 @@ func main() {
 		return nil
 	})
 
+	stopTicker := make(chan struct{})
 	if !staticMode {
 		go func() {
 			ticker := time.NewTicker(5 * time.Second)
 			defer ticker.Stop()
-			for range ticker.C {
-				checkApprovals()
-				pruneStalePermissions()
+			for {
+				select {
+				case <-ticker.C:
+					checkApprovals()
+					pruneStalePermissions()
+				case <-stopTicker:
+					return
+				}
 			}
 		}()
 	}
@@ -395,6 +406,7 @@ func main() {
 	case <-sig:
 	case <-done:
 	}
+	close(stopTicker)
 	if hookLn != nil {
 		hookLn.Close()
 		_ = os.Remove(hookSocketPath())

@@ -9,10 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	tele "gopkg.in/telebot.v3"
 )
+
+var modeMu sync.Mutex
 
 func handleSessionStartRelay(req HookRequest) any {
 	sessionID := req.SessionID
@@ -59,6 +62,8 @@ func handleSessionStartRelay(req HookRequest) any {
 }
 
 func readMode() string {
+	modeMu.Lock()
+	defer modeMu.Unlock()
 	data, err := os.ReadFile(filepath.Join(stateDir, "mode"))
 	if err != nil {
 		return "local"
@@ -71,6 +76,8 @@ func readMode() string {
 }
 
 func writeMode(mode string) {
+	modeMu.Lock()
+	defer modeMu.Unlock()
 	_ = os.MkdirAll(stateDir, 0700)
 	_ = os.WriteFile(filepath.Join(stateDir, "mode"), []byte(mode+"\n"), 0600)
 }

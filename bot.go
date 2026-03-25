@@ -180,21 +180,26 @@ func handleInbound(msg *tele.Message, text string, downloadImage func() (string,
 		return
 	}
 
+	// Copy sender to avoid capturing telebot's potentially reused pointer.
+	sender := &tele.User{ID: msg.Sender.ID, Username: msg.Sender.Username, FirstName: msg.Sender.FirstName}
+	msgID := msg.ID
+	msgChatID := msg.Chat.ID
+
 	// Cancel any stale draft from a previous unanswered message.
 	draftMu.Lock()
 	if oldDraft, ok := drafts[chatID]; ok {
-		go func() { _ = bot.SendMessageDraft(msg.Sender, oldDraft.ID, "") }()
+		go func() { _ = bot.SendMessageDraft(sender, oldDraft.ID, "") }()
 	}
 	// Show a persistent "thinking" draft threaded under the user's message.
 	draftID := generateDraftID()
-	drafts[chatID] = draftState{ID: draftID, MsgID: msg.ID}
+	drafts[chatID] = draftState{ID: draftID, MsgID: msgID}
 	draftMu.Unlock()
 	go func() {
-		_ = bot.SendMessageDraft(msg.Sender, draftID, "·",
-			&tele.SendOptions{ReplyTo: &tele.Message{ID: msg.ID}},
+		_ = bot.SendMessageDraft(sender, draftID, "·",
+			&tele.SendOptions{ReplyTo: &tele.Message{ID: msgID}},
 		)
 	}()
-	go func() { _ = bot.Notify(&tele.Chat{ID: msg.Chat.ID}, tele.Typing) }()
+	go func() { _ = bot.Notify(&tele.Chat{ID: msgChatID}, tele.Typing) }()
 
 	if access.AckReaction != "" {
 		ack := access.AckReaction
@@ -214,16 +219,16 @@ func handleInbound(msg *tele.Message, text string, downloadImage func() (string,
 
 	meta := map[string]string{
 		"chat_id": chatID,
-		"user_id": strconv.FormatInt(msg.Sender.ID, 10),
+		"user_id": strconv.FormatInt(sender.ID, 10),
 		"ts":      time.Unix(msg.Unixtime, 0).UTC().Format(time.RFC3339),
 	}
-	if msg.Sender.Username != "" {
-		meta["user"] = msg.Sender.Username
+	if sender.Username != "" {
+		meta["user"] = sender.Username
 	} else {
-		meta["user"] = strconv.FormatInt(msg.Sender.ID, 10)
+		meta["user"] = strconv.FormatInt(sender.ID, 10)
 	}
-	if msg.ID != 0 {
-		meta["message_id"] = strconv.Itoa(msg.ID)
+	if msgID != 0 {
+		meta["message_id"] = strconv.Itoa(msgID)
 	}
 	if imagePath != "" {
 		meta["image_path"] = imagePath

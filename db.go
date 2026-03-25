@@ -24,25 +24,34 @@ func initSessionDB() {
 		logf("sessions db open failed: %v", err)
 		return
 	}
-	sessDB.Exec(`CREATE TABLE IF NOT EXISTS sessions (
-		id TEXT PRIMARY KEY,
-		cwd TEXT,
-		project TEXT,
-		started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-		ended_at DATETIME,
-		status TEXT DEFAULT 'active',
-		archived_at DATETIME
-	)`)
-	sessDB.Exec(`CREATE TABLE IF NOT EXISTS events (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		session_id TEXT,
-		type TEXT,
-		tool_name TEXT,
-		preview TEXT,
-		result TEXT,
-		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-	)`)
-	sessDB.Exec(`CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id)`)
+	for _, stmt := range []string{
+		`CREATE TABLE IF NOT EXISTS sessions (
+			id TEXT PRIMARY KEY,
+			cwd TEXT,
+			project TEXT,
+			started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			ended_at DATETIME,
+			status TEXT DEFAULT 'active',
+			archived_at DATETIME
+		)`,
+		`CREATE TABLE IF NOT EXISTS events (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			session_id TEXT,
+			type TEXT,
+			tool_name TEXT,
+			preview TEXT,
+			result TEXT,
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id)`,
+	} {
+		if _, err := sessDB.Exec(stmt); err != nil {
+			logf("sessions db schema failed: %v", err)
+			sessDB.Close()
+			sessDB = nil
+			return
+		}
+	}
 }
 
 func dbSaveSession(s *SessionRecord) {
@@ -81,7 +90,10 @@ func dbActiveSessions() []SessionRecord {
 	var out []SessionRecord
 	for rows.Next() {
 		var s SessionRecord
-		rows.Scan(&s.ID, &s.CWD, &s.Project, &s.StartedAt, &s.Status)
+		if err := rows.Scan(&s.ID, &s.CWD, &s.Project, &s.StartedAt, &s.Status); err != nil {
+			logf("dbActiveSessions scan: %v", err)
+			continue
+		}
 		out = append(out, s)
 	}
 	return out
@@ -99,7 +111,10 @@ func dbRecentSessions(limit int) []SessionRecord {
 	var out []SessionRecord
 	for rows.Next() {
 		var s SessionRecord
-		rows.Scan(&s.ID, &s.CWD, &s.Project, &s.StartedAt, &s.EndedAt, &s.Status)
+		if err := rows.Scan(&s.ID, &s.CWD, &s.Project, &s.StartedAt, &s.EndedAt, &s.Status); err != nil {
+			logf("dbRecentSessions scan: %v", err)
+			continue
+		}
 		out = append(out, s)
 	}
 	return out
@@ -135,7 +150,10 @@ func dbSessionEvents(sessionID string) []EventRecord {
 	var out []EventRecord
 	for rows.Next() {
 		var e EventRecord
-		rows.Scan(&e.ID, &e.SessionID, &e.Type, &e.ToolName, &e.Preview, &e.Result, &e.CreatedAt)
+		if err := rows.Scan(&e.ID, &e.SessionID, &e.Type, &e.ToolName, &e.Preview, &e.Result, &e.CreatedAt); err != nil {
+			logf("dbSessionEvents scan: %v", err)
+			continue
+		}
 		out = append(out, e)
 	}
 	return out

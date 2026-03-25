@@ -94,7 +94,7 @@ func runMCP() {
 		switch req.Method {
 		case "initialize":
 			resp = handleInitialize(req.ID)
-			mcpReady = true
+			mcpReady.Store(true)
 		case "tools/list":
 			resp = handleToolsList(req.ID)
 		case "tools/call":
@@ -158,36 +158,34 @@ func handlePermissionRequest(params json.RawMessage) {
 		},
 	}
 
-	// Send to all allowlisted DMs (not groups).
-	for _, uid := range access.AllowFrom {
-		chatID := parseChatID(uid)
-		chat := &tele.Chat{ID: chatID}
-		msg, err := bot.Send(chat, text, &tele.SendOptions{
-			ParseMode:   tele.ModeHTML,
-			ReplyMarkup: markup,
-		})
-		if err != nil {
-			logf("permission-request: failed to send to %s: %v", uid, err)
-			continue
-		}
-
-		permMu.Lock()
-		pendingPerms[callbackID] = &PermissionRequest{
-			RequestID:    req.RequestID,
-			ToolName:     req.ToolName,
-			Description:  req.Description,
-			InputPreview: req.InputPreview,
-			TgMsgID:      msg.ID,
-			TgChatID:     chatID,
-			CreatedAt:    time.Now().UnixMilli(),
-		}
-		permMu.Unlock()
-
-		wsBroadcast("permission", callbackID, map[string]any{
-			"tool": req.ToolName, "preview": preview,
-			"has_suggestions": false,
-		})
+	// Send to first allowlisted user only to avoid callback ID collision.
+	chatID := parseChatID(access.AllowFrom[0])
+	chat := &tele.Chat{ID: chatID}
+	msg, err := bot.Send(chat, text, &tele.SendOptions{
+		ParseMode:   tele.ModeHTML,
+		ReplyMarkup: markup,
+	})
+	if err != nil {
+		logf("permission-request: failed to send to %s: %v", access.AllowFrom[0], err)
+		return
 	}
+
+	permMu.Lock()
+	pendingPerms[callbackID] = &PermissionRequest{
+		RequestID:    req.RequestID,
+		ToolName:     req.ToolName,
+		Description:  req.Description,
+		InputPreview: req.InputPreview,
+		TgMsgID:      msg.ID,
+		TgChatID:     chatID,
+		CreatedAt:    time.Now().UnixMilli(),
+	}
+	permMu.Unlock()
+
+	wsBroadcast("permission", callbackID, map[string]any{
+		"tool": req.ToolName, "preview": preview,
+		"has_suggestions": false,
+	})
 }
 
 func handlePermissionDecision(c tele.Context, allow bool) {
@@ -234,30 +232,33 @@ func handlePermissionDecision(c tele.Context, allow bool) {
 	wsBroadcast("answered", callbackID, map[string]string{"result": label})
 }
 
-// NOTE: calls writeJSON while holding permMu (lock ordering: permMu → stdoutMu).
-// Safe as long as no reverse ordering exists. Could block if stdout is slow.
 func pruneStalePermissions() {
 	permMu.Lock()
-	defer permMu.Unlock()
 	cutoff := time.Now().UnixMilli() - 5*60*1000
+	var stale []*PermissionRequest
 	for id, perm := range pendingPerms {
 		if perm.CreatedAt < cutoff {
+			stale = append(stale, perm)
 			delete(pendingPerms, id)
-			writeJSON(jrpcNotification{
-				JSONRPC: "2.0",
-				Method:  "notifications/claude/channel/permission",
-				Params: map[string]any{
-					"request_id": perm.RequestID,
-					"behavior":   "deny",
-				},
-			})
-			_, _ = bot.Edit(
-				&tele.Message{ID: perm.TgMsgID, Chat: &tele.Chat{ID: perm.TgChatID}},
-				fmt.Sprintf("⏰ <b>Expired</b> — <code>%s</code>: %s",
-					htmlEscape(perm.ToolName), htmlEscape(perm.Description)),
-				tele.ModeHTML,
-			)
 		}
+	}
+	permMu.Unlock()
+
+	for _, perm := range stale {
+		writeJSON(jrpcNotification{
+			JSONRPC: "2.0",
+			Method:  "notifications/claude/channel/permission",
+			Params: map[string]any{
+				"request_id": perm.RequestID,
+				"behavior":   "deny",
+			},
+		})
+		_, _ = bot.Edit(
+			&tele.Message{ID: perm.TgMsgID, Chat: &tele.Chat{ID: perm.TgChatID}},
+			fmt.Sprintf("⏰ <b>Expired</b> — <code>%s</code>: %s",
+				htmlEscape(perm.ToolName), htmlEscape(perm.Description)),
+			tele.ModeHTML,
+		)
 	}
 }
 
