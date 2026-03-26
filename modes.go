@@ -34,16 +34,6 @@ func handleSessionStartRelay(req HookRequest) any {
 		project = filepath.Base(cwd)
 	}
 
-	sess := &SessionRecord{
-		ID:        sessionID,
-		CWD:       cwd,
-		Project:   project,
-		StartedAt: time.Now().UTC().Format(time.RFC3339),
-		Status:    "active",
-	}
-	dbSaveSession(sess)
-	wsBroadcast("session", sessionID, sess)
-
 	if readMode() == "remote" {
 		accessMu.Lock()
 		access := loadAccess()

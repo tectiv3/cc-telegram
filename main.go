@@ -1,11 +1,8 @@
 package main
 
 import (
-	"database/sql"
-	"embed"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -16,13 +13,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/gorilla/websocket"
 	tele "gopkg.in/telebot.v3"
-	_ "modernc.org/sqlite"
 )
-
-//go:embed web/index.html
-var dashboardHTML embed.FS
 
 // Paths — set in main()
 var (
@@ -83,19 +75,6 @@ var (
 	// Pending hook permission relay
 	hookPermMu       sync.Mutex
 	pendingHookPerms = map[string]*PendingHookPermission{}
-
-	// Session database
-	sessDB *sql.DB
-
-	// WebSocket hub
-	wsClients   = map[*websocket.Conn]bool{}
-	wsClientsMu sync.Mutex
-
-	// Dashboard auth
-	dashToken string
-
-	// NOTE: accepts any origin. Safe for localhost-only single-user; revisit if exposed to network.
-	wsUpgrader = websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 )
 
 // --- Main ---
@@ -147,12 +126,6 @@ func main() {
 	} else {
 		_ = os.Remove(filepath.Join(stateDir, "single_user"))
 	}
-	initSessionDB()
-	defer func() {
-		if sessDB != nil {
-			sessDB.Close()
-		}
-	}()
 	loadEnvFile()
 
 	token := os.Getenv("TELEGRAM_BOT_TOKEN")
@@ -389,9 +362,6 @@ func main() {
 	}
 
 	hookLn := startHookListener()
-	if !singleUser {
-		startDashboard()
-	}
 
 	go bot.Start()
 

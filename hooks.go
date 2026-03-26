@@ -50,8 +50,6 @@ type PendingHookPermission struct {
 	TgMsgID               int
 	TgChatID              int64
 	ToolName              string
-	Preview               string
-	SessionID             string
 	PermissionSuggestions []any
 	AnswerCh              chan *HookPermissionAnswer
 }
@@ -252,14 +250,6 @@ func askQuestionViaTelegram(chatID int64, q HookQuestion) string {
 	pendingQuestions[callbackID] = pq
 	questionMu.Unlock()
 
-	opts := make([]map[string]string, len(q.Options))
-	for i, o := range q.Options {
-		opts[i] = map[string]string{"label": o.Label, "description": o.Description}
-	}
-	wsBroadcast("question", callbackID, map[string]any{
-		"question": q.Question, "header": q.Header, "options": opts,
-	})
-
 	defer func() {
 		questionMu.Lock()
 		delete(pendingQuestions, callbackID)
@@ -311,7 +301,6 @@ func handleQuestionCallback(c tele.Context, skip bool) {
 		_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: "Skipped"})
 		_, _ = bot.Edit(&tele.Message{ID: pq.TgMsgID, Chat: &tele.Chat{ID: pq.TgChatID}},
 			"🔧 <b>Delegated to UI</b>", tele.ModeHTML)
-		wsBroadcast("answered", callbackID, map[string]string{"result": "Skipped"})
 		return
 	}
 
@@ -326,7 +315,6 @@ func handleQuestionCallback(c tele.Context, skip bool) {
 	_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: answer})
 	_, _ = bot.Edit(&tele.Message{ID: pq.TgMsgID, Chat: &tele.Chat{ID: pq.TgChatID}},
 		fmt.Sprintf("✅ <b>Answered</b> — %s", htmlEscape(answer)), tele.ModeHTML)
-	wsBroadcast("answered", callbackID, map[string]string{"result": answer})
 }
 
 // --- Hook permission relay ---
@@ -400,19 +388,12 @@ func handlePermissionRelay(req HookRequest) any {
 		TgMsgID:               msg.ID,
 		TgChatID:              targetChatID,
 		ToolName:              req.ToolName,
-		Preview:               preview,
-		SessionID:             req.SessionID,
 		PermissionSuggestions: req.PermissionSuggestions,
 		AnswerCh:              answerCh,
 	}
 	hookPermMu.Lock()
 	pendingHookPerms[callbackID] = hp
 	hookPermMu.Unlock()
-
-	wsBroadcast("permission", callbackID, map[string]any{
-		"tool": req.ToolName, "preview": preview, "project": project,
-		"has_suggestions": len(req.PermissionSuggestions) > 0,
-	})
 
 	defer func() {
 		hookPermMu.Lock()
@@ -487,8 +468,6 @@ func handleHookPermCallback(c tele.Context, behavior string, includePerms bool) 
 	_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: label})
 	_, _ = bot.Edit(&tele.Message{ID: hp.TgMsgID, Chat: &tele.Chat{ID: hp.TgChatID}},
 		fmt.Sprintf("%s <b>%s</b> — <code>%s</code>", emoji, label, htmlEscape(hp.ToolName)), tele.ModeHTML)
-	wsBroadcast("answered", callbackID, map[string]string{"result": label})
-	dbSaveEvent(hp.SessionID, "permission", hp.ToolName, hp.Preview, label)
 }
 
 // --- Stop relay ---
@@ -511,13 +490,7 @@ var (
 )
 
 func handleStopRelay(req HookRequest) any {
-	// Always persist session end.
-	if req.SessionID != "" {
-		dbEndSession(req.SessionID, "stopped")
-		wsBroadcast("session_end", req.SessionID, nil)
-	}
-
-	// In local mode, just persist — don't send to Telegram or wait.
+	// In local mode, don't send to Telegram or wait.
 	if readMode() != "remote" {
 		return map[string]any{}
 	}
@@ -576,8 +549,6 @@ func handleStopRelay(req HookRequest) any {
 	stopMu.Lock()
 	pendingStops[callbackID] = ps
 	stopMu.Unlock()
-
-	wsBroadcast("stop", callbackID, map[string]string{"project": project})
 
 	defer func() {
 		stopMu.Lock()
@@ -640,12 +611,10 @@ func handleStopReplyButton(c tele.Context) {
 		}
 		_, _ = bot.Edit(&tele.Message{ID: ps.TgMsgID, Chat: &tele.Chat{ID: ps.TgChatID}},
 			fmt.Sprintf("💬 <b>Replied</b> — %s", htmlEscape(short)), tele.ModeHTML)
-		wsBroadcast("answered", callbackID, map[string]string{"result": "Replied"})
 	case <-time.After(5 * time.Minute):
 		_, _ = bot.Edit(&tele.Message{ID: ps.TgMsgID, Chat: &tele.Chat{ID: ps.TgChatID}},
 			"⏰ <b>Reply timed out</b>", tele.ModeHTML)
 		ps.AnswerCh <- &StopAnswer{}
-		wsBroadcast("answered", callbackID, map[string]string{"result": "Timed out"})
 	}
 }
 
@@ -668,7 +637,6 @@ func handleStopFinishButton(c tele.Context) {
 	_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: "Finished"})
 	_, _ = bot.Edit(&tele.Message{ID: ps.TgMsgID, Chat: &tele.Chat{ID: ps.TgChatID}},
 		"✅ <b>Session finished</b>", tele.ModeHTML)
-	wsBroadcast("answered", callbackID, map[string]string{"result": "Finished"})
 }
 
 // Text waiters: stop reply flow registers a channel for a chat ID,

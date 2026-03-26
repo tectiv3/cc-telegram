@@ -181,11 +181,6 @@ func handlePermissionRequest(params json.RawMessage) {
 		CreatedAt:    time.Now().UnixMilli(),
 	}
 	permMu.Unlock()
-
-	wsBroadcast("permission", callbackID, map[string]any{
-		"tool": req.ToolName, "preview": preview,
-		"has_suggestions": false,
-	})
 }
 
 func handlePermissionDecision(c tele.Context, allow bool) {
@@ -229,7 +224,6 @@ func handlePermissionDecision(c tele.Context, allow bool) {
 	_, _ = bot.Edit(&tele.Message{ID: perm.TgMsgID, Chat: &tele.Chat{ID: perm.TgChatID}}, updatedText, tele.ModeHTML)
 
 	_ = bot.Respond(c.Callback(), &tele.CallbackResponse{Text: label})
-	wsBroadcast("answered", callbackID, map[string]string{"result": label})
 }
 
 func pruneStalePermissions() {
